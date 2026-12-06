@@ -189,8 +189,7 @@ export interface TaskEffortProfile {
 
 export function selectTaskEffortProfile(
   kind: 'foundation' | 'design-contract' | 'feature-implement' | 'phase-verify' | 'final-verify' | 'security-audit' | 'release' | 'repair',
-  domain: WorkDomain,
-  featureCount = 1
+  domain: WorkDomain
 ): TaskEffortProfile {
   switch (kind) {
     case 'foundation':
@@ -223,7 +222,7 @@ export function selectTaskEffortProfile(
       return {
         primarySkill: 'frontend-implementation',
         skillIds: ['frontend-implementation'],
-        executionMode: featureCount <= 1 ? 'subagent' : 'subagent',
+        executionMode: 'subagent',
         modelTier: 'standard'
       };
     }

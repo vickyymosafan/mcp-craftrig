@@ -5,37 +5,40 @@ import type { RepoScannerPort } from '../../domain/ports.js';
 
 async function listAppRoutes(root: string): Promise<string[]> {
   const routes = new Set<string>();
-  const candidates = [
-    path.join(root, 'src', 'app'),
-    path.join(root, 'app'),
-    path.join(root, 'src', 'pages'),
-    path.join(root, 'pages')
+  const candidates: Array<{ dir: string; isPagesRouter: boolean }> = [
+    { dir: path.join(root, 'src', 'app'), isPagesRouter: false },
+    { dir: path.join(root, 'app'), isPagesRouter: false },
+    { dir: path.join(root, 'src', 'pages'), isPagesRouter: true },
+    { dir: path.join(root, 'pages'), isPagesRouter: true }
   ];
 
-  async function walk(dir: string, prefix: string, depth: number): Promise<void> {
+  async function walk(dir: string, prefix: string, depth: number, isPagesRouter: boolean): Promise<void> {
     if (depth > 4) return;
     let entries;
     try { entries = await readdir(dir, { withFileTypes: true }); } catch { return; }
     for (const entry of entries) {
       if (entry.name.startsWith('_') || entry.name.startsWith('.')) continue;
       if (entry.isDirectory()) {
-        const segment = entry.name.startsWith('(') && entry.name.endsWith(')')
+        if (isPagesRouter && entry.name === 'api') continue;
+        const segment = !isPagesRouter && entry.name.startsWith('(') && entry.name.endsWith(')')
           ? prefix
           : `${prefix}/${entry.name}`;
-        await walk(path.join(dir, entry.name), segment, depth + 1);
+        await walk(path.join(dir, entry.name), segment, depth + 1, isPagesRouter);
       } else if (/^(page|index)\.(tsx|ts|jsx|js|mdx|astro|svelte|vue)$/.test(entry.name)) {
         routes.add(prefix || '/');
-      } else if (/\.(tsx|jsx|astro|svelte|vue)$/.test(entry.name) && !/^(layout|loading|error|not-found|template|route)\./.test(entry.name)) {
+      } else if (
+        isPagesRouter &&
+        /\.(tsx|jsx|ts|js|mdx|astro|svelte|vue)$/.test(entry.name) &&
+        !/^(layout|loading|error|not-found|template|route)\./.test(entry.name)
+      ) {
         const stem = entry.name.replace(/\.[^.]+$/, '');
-        if (prefix.includes('pages') || dir.endsWith('pages')) {
-          routes.add(stem === 'index' ? (prefix || '/') : `${prefix}/${stem}`);
-        }
+        routes.add(stem === 'index' ? (prefix || '/') : `${prefix}/${stem}`);
       }
     }
   }
 
   for (const candidate of candidates) {
-    await walk(candidate, '', 0);
+    await walk(candidate.dir, '', 0, candidate.isPagesRouter);
   }
   return [...routes].sort().slice(0, 40);
 }

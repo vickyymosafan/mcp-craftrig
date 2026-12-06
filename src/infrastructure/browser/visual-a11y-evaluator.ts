@@ -119,8 +119,18 @@ export function evaluateDomVisualA11y(params: {
   const formatRgb = (rgba: Rgba): string =>
     `rgb(${Math.round(rgba[0])}, ${Math.round(rgba[1])}, ${Math.round(rgba[2])})`;
 
+  const styleCache = new WeakMap<Element, CSSStyleDeclaration>();
+  const getStyle = (el: Element): CSSStyleDeclaration => {
+    let cached = styleCache.get(el);
+    if (!cached) {
+      cached = getComputedStyle(el);
+      styleCache.set(el, cached);
+    }
+    return cached;
+  };
+
   const isVisible = (el: HTMLElement): { visible: boolean; style: CSSStyleDeclaration; rect: DOMRect } => {
-    const style = getComputedStyle(el);
+    const style = getStyle(el);
     const rect = el.getBoundingClientRect();
     const visible =
       style.display !== 'none' &&
@@ -132,45 +142,48 @@ export function evaluateDomVisualA11y(params: {
     return { visible, style, rect };
   };
 
+  const defaultCanvas: Rgba = colorScheme === 'dark' ? [10, 10, 12, 1] : [255, 255, 255, 1];
+  const bgCache = new WeakMap<Element, { color: Rgba; hasBackgroundImage: boolean }>();
+  const opacityCache = new WeakMap<Element, number>();
+
   const resolveEffectiveBackground = (el: Element): { color: Rgba; hasBackgroundImage: boolean } => {
-    const chain: Element[] = [];
-    let current: Element | null = el;
-    while (current) {
-      chain.push(current);
-      current = current.parentElement;
-    }
-    chain.reverse();
+    const cached = bgCache.get(el);
+    if (cached) return cached;
 
-    const defaultCanvas: Rgba = colorScheme === 'dark' ? [10, 10, 12, 1] : [255, 255, 255, 1];
-    let backdrop: Rgba = defaultCanvas;
-    let hasBackgroundImage = false;
+    const parentResult = el.parentElement
+      ? resolveEffectiveBackground(el.parentElement)
+      : { color: defaultCanvas, hasBackgroundImage: false };
 
-    for (const node of chain) {
-      const s = getComputedStyle(node);
-      if (s.backgroundImage && s.backgroundImage !== 'none') {
-        hasBackgroundImage = true;
-      }
-      const bg = parseColor(s.backgroundColor);
-      const nodeOpacity = Math.min(1, Math.max(0, Number(s.opacity) || 1));
-      if (bg[3] > 0) {
-        const scaledBg: Rgba = [bg[0], bg[1], bg[2], bg[3] * nodeOpacity];
-        backdrop = compositeOver(scaledBg, backdrop);
-      }
+    const s = getStyle(el);
+    let backdrop = parentResult.color;
+    const hasBackgroundImage = parentResult.hasBackgroundImage || Boolean(s.backgroundImage && s.backgroundImage !== 'none');
+    const bg = parseColor(s.backgroundColor);
+    const nodeOpacity = Math.min(1, Math.max(0, Number(s.opacity) || 1));
+    if (bg[3] > 0) {
+      const scaledBg: Rgba = [bg[0], bg[1], bg[2], bg[3] * nodeOpacity];
+      backdrop = compositeOver(scaledBg, backdrop);
     }
 
-    return { color: backdrop, hasBackgroundImage };
+    const result = { color: backdrop, hasBackgroundImage };
+    bgCache.set(el, result);
+    return result;
+  };
+
+  const resolveCumulativeOpacity = (el: Element): number => {
+    const cached = opacityCache.get(el);
+    if (cached !== undefined) return cached;
+
+    const parentOpacity = el.parentElement ? resolveCumulativeOpacity(el.parentElement) : 1;
+    const op = Number(getStyle(el).opacity);
+    const cumulative = Number.isFinite(op) ? parentOpacity * op : parentOpacity;
+    opacityCache.set(el, cumulative);
+    return cumulative;
   };
 
   const resolveEffectiveForeground = (el: HTMLElement, style: CSSStyleDeclaration, bg: Rgba): Rgba => {
-    let fg = parseColor(style.color);
-    let opacityProduct = 1;
-    let current: Element | null = el;
-    while (current) {
-      const op = Number(getComputedStyle(current).opacity);
-      if (Number.isFinite(op)) opacityProduct *= op;
-      current = current.parentElement;
-    }
-    fg = [fg[0], fg[1], fg[2], fg[3] * Math.min(1, Math.max(0, opacityProduct))];
+    const rawFg = parseColor(style.color);
+    const opacityProduct = resolveCumulativeOpacity(el);
+    const fg: Rgba = [rawFg[0], rawFg[1], rawFg[2], rawFg[3] * Math.min(1, Math.max(0, opacityProduct))];
     return compositeOver(fg, bg);
   };
 

@@ -6,9 +6,9 @@
 [![Author: vickymosafan](https://img.shields.io/badge/Author-vickymosafan-blueviolet.svg)](https://github.com/vickymosafan)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.12.0-brightgreen.svg)](package.json)
 [![TypeScript](https://img.shields.io/badge/TypeScript-Strict-blue.svg)](tsconfig.json)
-[![MCP Protocol](https://img.shields.io/badge/MCP-SDK%20v2%20%7C%2040%20Tools-purple.svg)](https://modelcontextprotocol.io)
+[![MCP Protocol](https://img.shields.io/badge/MCP-SDK%20v2%20%7C%2039%20Tools-purple.svg)](https://modelcontextprotocol.io)
 [![Agent Skills](https://img.shields.io/badge/Skills-21%20Portable-indigo.svg)](.agent/skills/)
-[![Test Suite](https://img.shields.io/badge/Tests-88%2F88%20PASS-success.svg)](tests/)
+[![Test Suite](https://img.shields.io/badge/Tests-98%2F98%20PASS-success.svg)](tests/)
 
 **Craftrig** is an open-source Model Context Protocol (MCP) server engineered to orchestrate multi-agent coding workflows with **Clean Architecture**, **Blueprint Architect interviews**, **token-efficient multi-phase DAG autopilot**, **case-insensitive file ownership locks with SHA-256 drift detection**, **automated localhost Playwright QA**, **mandatory final file-sync audits**, and **Conventional Commits 1.0.0 generation (without pushing)**.
 
@@ -111,7 +111,7 @@ Even without creating an execution plan, you can use Craftrig directly for rapid
    - `PASS` checkpoints require valid plan-scoped `evidenceId`s (`accessibility` and `typography-color` reject screenshot-only or responsive-only evidence).
    - Lean SQLite WAL backend (`node:sqlite`, 512 KB cache cap, bounded WAL, idle auto-close to 0 RAM) + 50 MB default LRU evidence quota (`blobs/<sha256>.jpg`) that protects active and `PASS` checkpoint artifacts.
 4. **MCP SDK v2 Native Capabilities:**
-   - All **40 tool names** strictly satisfy `^[a-zA-Z0-9_-]{1,50}$` so every tool auto-enables cleanly in Antigravity (`mcp_craftrig_<tool>` `<= 64` chars) and all other MCP hosts.
+   - All **39 tool names** strictly satisfy `^[a-zA-Z0-9_-]{1,50}$` so every tool auto-enables cleanly in Antigravity (`mcp_craftrig_<tool>` `<= 64` chars) and all other MCP hosts.
    - Supports `logging` notifications (`ctx.mcpReq.log`), `notifications/progress`, and request cancellation (`ctx.mcpReq.signal.aborted`).
 
 ### Clean Architecture Layers
@@ -121,7 +121,7 @@ Even without creating an execution plan, you can use Craftrig directly for rapid
 | **Domain** | `src/domain/` | Entities, value objects, DAG validator, case-insensitive file ownership, Conventional Commit 1.0.0 builder, errors, ports (zero framework/FS imports). |
 | **Application** | `src/application/` | Use cases: `TaskService`, `TaskPlanner`, `AutopilotService`, `BlueprintArchitectService`, `SkillRouter`, `commit-message-builder`, `final-file-sync-audit`. |
 | **Infrastructure** | `src/infrastructure/` | Lean SQLite & JSON state repos, serialized atomic file writer, SHA-256 file fingerprinter, Playwright/axe/WebGL inspector, localhost dev-server supervisor, `execFile` git status reader, workspace security guard. |
-| **Interfaces** | `src/interfaces/mcp/` | Zod v4 input validation/normalizers, 40 MCP tools, 7 read-only resources, 2 resource templates, 2 workflow prompts. |
+| **Interfaces** | `src/interfaces/mcp/` | Zod v4 input validation/normalizers, 39 MCP tools, 7 read-only resources, 2 resource templates, 2 workflow prompts. |
 | **Skills & Catalogs** | `.agent/skills/`, `catalogs/` | 21 portable Agent Skills, 70-module capability catalog, 19 agent roles, 36 design references, design options menu. |
 
 ---
@@ -231,7 +231,7 @@ Add to your target project's `.vscode/settings.json` (verified automatically by 
 
 ---
 
-## 🛠️ Complete MCP Tools Reference (40 Tools)
+## 🛠️ Complete MCP Tools Reference (39 Tools)
 
 ### Blueprint Architect & Autopilot (5)
 | Tool Name | Mode | Description |
@@ -275,14 +275,13 @@ Add to your target project's `.vscode/settings.json` (verified automatically by 
 | `craftrig_invalidate_checkpoints` | Write | Invalidates affected checkpoints after source/config edits so stale `PASS` statuses cannot be reused. |
 | `craftrig_reopen_task` | Write | Reopens a task (optionally cascading downstream) and invalidates plan checkpoints. |
 
-### Lean Storage & Catalogs (5)
+### Lean Storage & Catalogs (4)
 | Tool Name | Mode | Description |
 | :--- | :--- | :--- |
 | `craftrig_archive_plan` | Write | Brotli-compresses a completed plan to `.craftrig/archive/<planId>.json.br`, purges active state, and emits final audit + commit message. |
 | `craftrig_storage_maintenance` | Write | Reports DB/WAL stats, runs SQLite incremental vacuum + WAL truncate, and enforces the LRU evidence quota. |
 | `craftrig_list_modules` | Read | Lists or filters the 70 engineering & governance capability modules in `catalogs/modules.json`. |
 | `craftrig_list_skills` | Read | Lists all 21 local Agent Skills with descriptions and file paths. |
-| `craftrig_ensure_dev_server` | Write | Alias under the `craftrig_` namespace to idempotently start/reuse an allowlisted local dev server. |
 
 ### Localhost Runtime & Playwright Browser QA (9)
 | Tool Name | Mode | Description |

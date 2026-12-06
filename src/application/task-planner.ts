@@ -3,6 +3,7 @@ import type { AutonomyMode, ProjectBlueprint } from '../domain/blueprint.js';
 import type { ExecutionPlan, ExecutionPlanPhaseSummary, TaskNode, WorkDomain } from '../domain/models.js';
 import { QUALITY_DIMENSIONS } from '../domain/models.js';
 import { assertAcyclicDependencyGraph } from '../domain/dag-validator.js';
+import { detectDomainsFromText } from './blueprint-parser.js';
 import { routeSkillsForBlueprint, selectTaskEffortProfile } from './skill-router.js';
 
 const now = () => new Date().toISOString();
@@ -12,22 +13,6 @@ export interface CreatePlanInput {
   request: string;
   domains?: WorkDomain[];
   maxRepairIterations?: number;
-}
-
-const DOMAIN_RULES: Array<{ domain: WorkDomain; pattern: RegExp }> = [
-  { domain: 'frontend', pattern: /frontend|website|web app|ui|ux|page|dashboard|portfolio|landing/i },
-  { domain: 'backend', pattern: /backend|api|server|service|endpoint/i },
-  { domain: 'design', pattern: /design|interface|layout|theme|typography|color|component/i },
-  { domain: 'responsive', pattern: /responsive|mobile|tablet|viewport|breakpoint/i },
-  { domain: 'threejs', pattern: /three\.?js|3d|webgl|shader|glsl|scene/i },
-  { domain: 'motion', pattern: /animation|motion|transition|gesture|scroll effect/i },
-  { domain: 'security', pattern: /security|auth|permission|privacy|vulnerability/i },
-  { domain: 'data', pattern: /database|migration|schema|data model/i }
-];
-
-function inferDomains(request: string): WorkDomain[] {
-  const found = DOMAIN_RULES.filter(rule => rule.pattern.test(request)).map(rule => rule.domain);
-  return found.length > 0 ? [...new Set(found)] : ['frontend'];
 }
 
 type PlannerTaskDraft = Omit<
@@ -60,7 +45,7 @@ export class TaskPlanner {
 
   create(input: CreatePlanInput): { plan: ExecutionPlan; tasks: TaskNode[] } {
     const planId = randomUUID();
-    const selectedDomains: WorkDomain[] = input.domains?.length ? [...new Set(input.domains)] : inferDomains(input.request);
+    const selectedDomains: WorkDomain[] = input.domains?.length ? [...new Set(input.domains)] : detectDomainsFromText(input.request);
     const hasUi = selectedDomains.some(domain => ['frontend', 'design', 'responsive', 'threejs', 'motion'].includes(domain));
     const domains: WorkDomain[] = hasUi && !selectedDomains.includes('frontend')
       ? ['frontend', ...selectedDomains]
@@ -76,7 +61,7 @@ export class TaskPlanner {
     const discovery = add({
       title: 'Discover requirements and repository context',
       description: 'Extract acceptance criteria, inspect source-of-truth files, identify unknowns and map affected areas.',
-      ownerRole: 'discovery-lead', skillIds: ['repository-discovery', 'requirements-evidence'],
+      ownerRole: 'discovery-lead', skillIds: ['repository-discovery'],
       moduleIds: [1, 20, 39, 49, 64, 67], domains, dependsOn: [], parallelGroup: null, requiredEvidence: true,
       recommendedPaths: ['docs', 'catalogs']
     });
@@ -183,7 +168,7 @@ export class TaskPlanner {
     const performanceQA = hasUi ? add({
       title: 'Run performance and runtime checks',
       description: 'Inspect build output, loading, console/network errors, browser rendering and relevant GPU/frame budgets.',
-      ownerRole: 'performance-qa-agent', skillIds: ['performance-qa', 'threejs-shaders'], moduleIds: [12, 15, 26, 30, 36, 44],
+      ownerRole: 'performance-qa-agent', skillIds: hasThreeJs ? ['performance-qa', 'threejs-shaders'] : ['performance-qa'], moduleIds: [12, 15, 26, 30, 36, 44],
       domains: ['frontend', ...domains.filter(d => ['threejs', 'motion'].includes(d))], dependsOn: finalDeps, parallelGroup: 'final-assurance', requiredEvidence: true,
       recommendedPaths: ['evidence/performance', 'tests/performance']
     }) : null;
@@ -258,7 +243,7 @@ export class TaskPlanner {
 
       if (phase.order === 0) {
         // Phase 0: lean architecture + design contract (only if UI exists)
-        const archProfile = selectTaskEffortProfile('foundation', 'frontend', phase.features.length);
+        const archProfile = selectTaskEffortProfile('foundation', 'frontend');
         archProfile.skillIds.forEach(s => usedSkills.add(s));
         const archTask = add({
           title: `[${phase.name}] Architecture, scaffold & shared contracts`,
@@ -282,7 +267,7 @@ export class TaskPlanner {
         phaseTaskIds.push(archTask);
 
         if (hasUi) {
-          const designProfile = selectTaskEffortProfile('design-contract', 'design', 1);
+          const designProfile = selectTaskEffortProfile('design-contract', 'design');
           designProfile.skillIds.forEach(s => usedSkills.add(s));
           const designTask = add({
             title: `[${phase.name}] Design tokens & theme contract (${blueprint.themePolicy.mode})`,
@@ -315,7 +300,7 @@ export class TaskPlanner {
         }
 
         for (const workDomain of implDomains) {
-          const profile = selectTaskEffortProfile('feature-implement', workDomain, phase.features.length);
+          const profile = selectTaskEffortProfile('feature-implement', workDomain);
           profile.skillIds.forEach(s => usedSkills.add(s));
           const ownerRole =
             workDomain === 'threejs' ? 'threejs-developer'
@@ -350,7 +335,7 @@ export class TaskPlanner {
       }
 
       // Per-phase deterministic verification gate (0 subagent LLM tokens!)
-      const verifyProfile = selectTaskEffortProfile('phase-verify', 'frontend', 1);
+      const verifyProfile = selectTaskEffortProfile('phase-verify', 'frontend');
       deterministicToolTasks++;
       const verifyId = add({
         title: `[${phase.name}] Deterministic build & route verification`,
@@ -388,7 +373,7 @@ export class TaskPlanner {
     const finalGateDeps: string[] = [];
 
     if (hasUi) {
-      const finalQaProfile = selectTaskEffortProfile('final-verify', 'responsive', 1);
+      const finalQaProfile = selectTaskEffortProfile('final-verify', 'responsive');
       deterministicToolTasks++;
       const finalDeterministicQa = add({
         title: 'Final cross-phase deterministic UI, Contrast, A11y & WebGL verification',
@@ -413,7 +398,7 @@ export class TaskPlanner {
     }
 
     if (hasSecurityOrBackend) {
-      const secProfile = selectTaskEffortProfile('security-audit', 'security', 1);
+      const secProfile = selectTaskEffortProfile('security-audit', 'security');
       secProfile.skillIds.forEach(s => usedSkills.add(s));
       const secTask = add({
         title: 'Targeted security, auth & boundary verification',
@@ -437,7 +422,7 @@ export class TaskPlanner {
       finalGateDeps.push(secTask);
     }
 
-    const releaseProfile = selectTaskEffortProfile('release', 'release', 1);
+    const releaseProfile = selectTaskEffortProfile('release', 'release');
     releaseProfile.skillIds.forEach(s => usedSkills.add(s));
     const releaseTask = add({
       title: 'Evaluate quality gate & prepare release handoff packet',

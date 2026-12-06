@@ -5,13 +5,14 @@ import {
   type ConventionalCommitType
 } from '../domain/conventional-commit.js';
 import type { ExecutionPlan, QualityCheckpoint, TaskNode } from '../domain/models.js';
-import type { GitChangesReaderPort } from '../domain/ports.js';
+import type { GitChangesReaderPort, WorkingTreeChanges } from '../domain/ports.js';
 
 export interface CommitOverrides {
   type?: ConventionalCommitType;
   scope?: string | null;
   summary?: string;
   breakingChange?: string | null;
+  preloadedWorkingTree?: WorkingTreeChanges;
 }
 
 export async function buildPlanConventionalCommit(
@@ -20,9 +21,10 @@ export async function buildPlanConventionalCommit(
   gitChangesReader?: GitChangesReaderPort,
   overrides: CommitOverrides = {}
 ): Promise<ConventionalCommitArtifact> {
-  const workingTree = gitChangesReader
-    ? await gitChangesReader.readWorkingTreeChanges().catch(() => ({ isGitRepo: false, changedFiles: [] }))
-    : { isGitRepo: false, changedFiles: [] };
+  const workingTree = overrides.preloadedWorkingTree
+    ?? (gitChangesReader
+      ? await gitChangesReader.readWorkingTreeChanges().catch(() => ({ isGitRepo: false, changedFiles: [] }))
+      : { isGitRepo: false, changedFiles: [] });
 
   const completedTasks = snapshot.tasks.filter(t => t.status === 'completed');
   const handoffFiles = completedTasks.flatMap(t => [

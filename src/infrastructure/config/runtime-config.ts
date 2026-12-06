@@ -13,7 +13,6 @@ export interface CraftrigRuntimeConfig {
   stateBackend: StateBackendMode;
   sqliteIdleCloseMs: number;
 }
-export type HarnessRuntimeConfig = CraftrigRuntimeConfig;
 
 function boundedInteger(value: string | undefined, fallback: number, minimum: number, maximum: number, variableName: string): number {
   if (value === undefined || value.trim() === '') return fallback;

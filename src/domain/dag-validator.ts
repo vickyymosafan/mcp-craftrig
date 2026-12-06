@@ -51,8 +51,9 @@ export function computeDownstreamMetrics(nodes: readonly DagNodeLike[]): Map<str
   }
 
   const topoOrder: string[] = [];
-  while (queue.length > 0) {
-    const currentId = queue.shift()!;
+  let head = 0;
+  while (head < queue.length) {
+    const currentId = queue[head++]!;
     topoOrder.push(currentId);
 
     const nextNodes = directDependents.get(currentId) ?? [];

@@ -5,18 +5,19 @@ import type {
   RequirementTraceabilityEntry,
   TaskHandoff
 } from '../domain/blueprint.js';
-import type { StateRepository, GitChangesReaderPort, FileFingerprinterPort } from '../domain/ports.js';
+import type {
+  StateRepository,
+  GitChangesReaderPort,
+  WorkingTreeChanges,
+  FileFingerprinterPort
+} from '../domain/ports.js';
 import type { ConventionalCommitArtifact } from '../domain/conventional-commit.js';
-import { buildPlanConventionalCommit, type CommitOverrides } from './commit-message-builder.js';
-import { buildFinalFileSyncAudit, type FinalFileSyncAudit } from './final-file-sync-audit.js';
 import type {
   BatchClaimItem,
   BatchClaimResult,
   EvidenceRecord,
   ExecutionPlan,
-  FileFingerprint,
   FileLockRecord,
-  HarnessState,
   PlanInsights,
   QualityCheckpoint,
   ServerProcessRecord,
@@ -24,166 +25,36 @@ import type {
   TaskStatus,
   WorkDomain
 } from '../domain/models.js';
-import { QUALITY_DIMENSIONS } from '../domain/models.js';
 import { ConflictError, NotFoundError, ValidationError } from '../domain/errors.js';
-import { findLockConflict, normalizeOwnedPath, normalizeOwnedPaths, pathsOverlap } from '../domain/file-ownership.js';
+import { normalizeOwnedPath, normalizeOwnedPaths, pathsOverlap } from '../domain/file-ownership.js';
 import { computeDownstreamMetrics } from '../domain/dag-validator.js';
+import { buildPlanConventionalCommit, type CommitOverrides } from './commit-message-builder.js';
+import { buildFinalFileSyncAudit, type FinalFileSyncAudit } from './final-file-sync-audit.js';
 import { TaskPlanner, type CreatePlanInput } from './task-planner.js';
 import { selectTaskEffortProfile } from './skill-router.js';
+import {
+  acquireTaskLocks,
+  autoRecoverExpiredLeases,
+  capturePathFingerprints,
+  ensureFileLocks,
+  evaluateFileSyncEntries,
+  inspectLocksDrift,
+  releaseLocksForTasks,
+  type FileSyncCheckResult,
+  type FileSyncEntry,
+  type ListFileLocksFilter
+} from './file-lock-manager.js';
+import {
+  buildInitialCheckpoints,
+  computePlanInsightsFromState,
+  computeRequirementTraceabilityFromState,
+  evaluateGateChecks,
+  validateVisualOrA11yCheckpointEvidence
+} from './plan-analytics.js';
+
+export type { ListFileLocksFilter, FileSyncEntry, FileSyncCheckResult };
 
 const now = () => new Date().toISOString();
-
-function ensureFileLocks(state: HarnessState): Record<string, FileLockRecord> {
-  return (state.fileLocks ??= {});
-}
-
-function autoRecoverExpiredLeases(state: HarnessState, nowMs = Date.now()): number {
-  let recoveredCount = 0;
-  const fileLocks = ensureFileLocks(state);
-  for (const task of Object.values(state.tasks)) {
-    if (task.status === 'in_progress' && task.leaseExpiresAt) {
-      const expires = Date.parse(task.leaseExpiresAt);
-      if (Number.isFinite(expires) && nowMs > expires) {
-        task.status = 'pending';
-        task.claimedBy = null;
-        task.leaseExpiresAt = null;
-        task.updatedAt = new Date(nowMs).toISOString();
-        task.failureReason = `Auto-recovered: agent lease expired at ${new Date(expires).toISOString()}`;
-        for (const [lockPath, lock] of Object.entries(fileLocks)) {
-          if (lock.taskId === task.id) {
-            delete fileLocks[lockPath];
-          }
-        }
-        recoveredCount++;
-      }
-    }
-  }
-  return recoveredCount;
-}
-
-function acquireTaskLocks(
-  state: HarnessState,
-  task: TaskNode,
-  agentId: string,
-  pathsToLock: readonly string[],
-  timestamp: string,
-  expiresAt?: string | null,
-  fingerprints?: ReadonlyMap<string, FileFingerprint>
-): string[] {
-  const normalized = normalizeOwnedPaths(pathsToLock);
-  const fileLocks = ensureFileLocks(state);
-  const activeLocks = Object.values(fileLocks);
-
-  const sortedCandidates = [...normalized].sort();
-  for (const candidate of sortedCandidates) {
-    const conflict = findLockConflict(candidate, activeLocks, task.id);
-    if (conflict) {
-      throw new ConflictError(
-        `File ownership conflict: "${candidate}" overlaps with active lock "${conflict.path}" held by agent "${conflict.agentId}" on task "${conflict.taskId}". Hint: wait for task "${conflict.taskId}" to complete or claim disjoint subpaths.`
-      );
-    }
-  }
-
-  for (const candidate of normalized) {
-    // Remove any case-variant key owned by the same task to keep locks deduplicated on case-insensitive FS
-    const lowerCandidate = candidate.toLowerCase();
-    for (const [existingKey, existingLock] of Object.entries(fileLocks)) {
-      if (existingLock.taskId === task.id && existingKey.toLowerCase() === lowerCandidate && existingKey !== candidate) {
-        delete fileLocks[existingKey];
-      }
-    }
-    const existingRecord = fileLocks[candidate];
-    const baselineFingerprint = fingerprints?.get(lowerCandidate) ?? existingRecord?.baselineFingerprint ?? null;
-    fileLocks[candidate] = {
-      path: candidate,
-      planId: task.planId,
-      taskId: task.id,
-      agentId,
-      acquiredAt: timestamp,
-      expiresAt: expiresAt ?? null,
-      baselineFingerprint
-    };
-  }
-  return normalized;
-}
-
-function releaseLocksForTasks(state: HarnessState, taskIds: ReadonlySet<string>): void {
-  const fileLocks = ensureFileLocks(state);
-  for (const [lockPath, lock] of Object.entries(fileLocks)) {
-    if (taskIds.has(lock.taskId)) {
-      delete fileLocks[lockPath];
-    }
-  }
-}
-
-function validateVisualOrA11yCheckpointEvidence(dimension: string, attached: readonly EvidenceRecord[]): void {
-  if (dimension !== 'typography-color' && dimension !== 'accessibility') return;
-
-  if (attached.every(ev => ev.kind === 'screenshot')) {
-    throw new ValidationError(
-      `Cannot mark ${dimension} PASS using screenshot evidence alone; run localhost_audit_visual_a11y or attach verified contrast/a11y audit evidence.`
-    );
-  }
-
-  const visualA11yReports = attached.filter(
-    ev => ev.kind === 'browser-report' && ev.metadata.auditType === 'visual-a11y'
-  );
-  const nonVisualBrowserReports = attached.filter(
-    ev => ev.kind === 'browser-report' && ev.metadata.auditType !== 'visual-a11y'
-  );
-
-  if (visualA11yReports.length === 0 && nonVisualBrowserReports.length > 0) {
-    throw new ValidationError(
-      `Cannot mark ${dimension} PASS using responsive/interaction browser reports alone; run localhost_audit_visual_a11y first.`
-    );
-  }
-
-  for (const report of visualA11yReports) {
-    const contrastViolations = Number(report.metadata.totalContrastViolations ?? 0);
-    const axeViolations = Number(report.metadata.totalAxeViolations ?? 0);
-    if (report.metadata.overallStatus !== 'pass' || contrastViolations > 0 || axeViolations > 0) {
-      throw new ValidationError(
-        `Cannot mark ${dimension} PASS while visual-a11y audit reports failures (status=${String(report.metadata.overallStatus)}, contrastViolations=${contrastViolations}, axeViolations=${axeViolations}).`
-      );
-    }
-
-    const expectedSchemes = Array.isArray(report.metadata.expectedColorSchemes)
-      ? report.metadata.expectedColorSchemes.map(String)
-      : [];
-    const testedSchemes = Array.isArray(report.metadata.testedColorSchemes)
-      ? new Set(report.metadata.testedColorSchemes.map(String))
-      : new Set<string>();
-    if (expectedSchemes.some(scheme => !testedSchemes.has(scheme))) {
-      throw new ValidationError(
-        `Cannot mark ${dimension} PASS: visual-a11y audit did not test all expected color schemes.`
-      );
-    }
-  }
-}
-
-export interface ListFileLocksFilter {
-  planId?: string;
-  taskId?: string;
-  path?: string;
-}
-
-export interface FileSyncEntry {
-  path: string;
-  status: 'clean' | 'drifted_on_disk' | 'deleted_on_disk' | 'locked_by_other_agent' | 'untracked_new';
-  safeToWrite: boolean;
-  recoveryAction: 'proceed' | 'reload_file_before_edit' | 'wait_for_lock_owner';
-  lockOwner: { taskId: string; agentId: string; lockPath: string } | null;
-  baselineFingerprint: FileFingerprint | null;
-  currentFingerprint: FileFingerprint | null;
-  detail: string;
-}
-
-export interface FileSyncCheckResult {
-  allSafeToWrite: boolean;
-  conflictsCount: number;
-  files: FileSyncEntry[];
-  guidance: string;
-}
 
 export class TaskService {
   constructor(
@@ -193,29 +64,9 @@ export class TaskService {
     private readonly fileFingerprinter?: FileFingerprinterPort
   ) {}
 
-  private async captureFingerprints(paths: readonly string[]): Promise<Map<string, FileFingerprint>> {
-    const map = new Map<string, FileFingerprint>();
-    if (!this.fileFingerprinter || paths.length === 0) return map;
-    const normalized = normalizeOwnedPaths(paths);
-    await Promise.all(normalized.map(async p => {
-      try {
-        const fp = await this.fileFingerprinter!.capture(p);
-        map.set(p.toLowerCase(), fp);
-      } catch {
-        // Non-fatal: lock acquisition proceeds even if file cannot be stat'd
-      }
-    }));
-    return map;
-  }
-
   async createPlan(input: CreatePlanInput): Promise<{ plan: ExecutionPlan; tasks: TaskNode[]; checkpoints: QualityCheckpoint[] }> {
     const { plan, tasks } = this.planner.create(input);
-    const checkpointSet = QUALITY_DIMENSIONS.filter(item => plan.checkpointIds.includes(item.id));
-    const checkpoints: QualityCheckpoint[] = checkpointSet.map(item => ({
-      id: `${plan.id}:${item.id}`, title: item.title, status: 'pending',
-      required: item.required || (item.id === 'motion' && plan.domains.includes('motion')) || (item.id === '3d-rendering' && plan.domains.includes('threejs')),
-      evidenceIds: [], reason: null, updatedAt: now()
-    }));
+    const checkpoints = buildInitialCheckpoints(plan, now());
     await this.repository.transact(state => {
       state.plans[plan.id] = plan;
       for (const task of tasks) state.tasks[task.id] = task;
@@ -234,16 +85,7 @@ export class TaskService {
     } = {}
   ): Promise<{ plan: ExecutionPlan; tasks: TaskNode[]; checkpoints: QualityCheckpoint[]; blueprint: ProjectBlueprint }> {
     const { plan, tasks } = this.planner.createFromBlueprint(blueprint, options);
-    const checkpointSet = QUALITY_DIMENSIONS.filter(item => plan.checkpointIds.includes(item.id));
-    const checkpoints: QualityCheckpoint[] = checkpointSet.map(item => ({
-      id: `${plan.id}:${item.id}`,
-      title: item.title,
-      status: 'pending',
-      required: item.required || (item.id === 'motion' && plan.domains.includes('motion')) || (item.id === '3d-rendering' && plan.domains.includes('threejs')),
-      evidenceIds: [],
-      reason: null,
-      updatedAt: now()
-    }));
+    const checkpoints = buildInitialCheckpoints(plan, now());
 
     await this.repository.transact(state => {
       state.blueprints = state.blueprints ?? {};
@@ -277,7 +119,9 @@ export class TaskService {
   async getEvidenceForPlan(planId: string): Promise<EvidenceRecord[]> {
     const state = await this.repository.read();
     if (!state.plans[planId]) throw new NotFoundError('Plan', planId);
-    return Object.values(state.evidence).filter(item => item.planId === planId).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    return Object.values(state.evidence)
+      .filter(item => item.planId === planId)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }
 
   async getReadyTasks(planId: string): Promise<TaskNode[]> {
@@ -289,21 +133,14 @@ export class TaskService {
       const readyTasks = planTasks.filter(task =>
         task.status === 'pending' && task.dependsOn.every(depId => state.tasks[depId]?.status === 'completed')
       );
-
-      if (readyTasks.length <= 1) {
-        return readyTasks;
-      }
+      if (readyTasks.length <= 1) return readyTasks;
 
       const metrics = computeDownstreamMetrics(planTasks);
       return [...readyTasks].sort((a, b) => {
         const metricA = metrics.get(a.id) ?? { transitiveCount: 0, maxDepth: 0 };
         const metricB = metrics.get(b.id) ?? { transitiveCount: 0, maxDepth: 0 };
-        if (metricB.transitiveCount !== metricA.transitiveCount) {
-          return metricB.transitiveCount - metricA.transitiveCount;
-        }
-        if (metricB.maxDepth !== metricA.maxDepth) {
-          return metricB.maxDepth - metricA.maxDepth;
-        }
+        if (metricB.transitiveCount !== metricA.transitiveCount) return metricB.transitiveCount - metricA.transitiveCount;
+        if (metricB.maxDepth !== metricA.maxDepth) return metricB.maxDepth - metricA.maxDepth;
         return 0;
       });
     });
@@ -311,165 +148,12 @@ export class TaskService {
 
   async getPlanInsights(planId: string): Promise<PlanInsights> {
     const state = await this.repository.read();
-    const plan = state.plans[planId];
-    if (!plan) throw new NotFoundError('Plan', planId);
-
-    const tasks = plan.taskIds.map(id => state.tasks[id]).filter((task): task is TaskNode => Boolean(task));
-    const totalTasks = tasks.length;
-    const completedTasks = tasks.filter(t => t.status === 'completed').length;
-    const inProgressTasks = tasks.filter(t => t.status === 'in_progress').length;
-    const pendingTasks = tasks.filter(t => t.status === 'pending').length;
-    const failedOrBlockedTasks = tasks.filter(t => t.status === 'failed' || t.status === 'blocked').length;
-    const completionPercentage = totalTasks > 0 ? Math.round((completedTasks / totalTasks) * 100) : 0;
-
-    const metrics = computeDownstreamMetrics(tasks);
-
-    // Critical path among unfinished tasks
-    const unfinishedMap = new Map<string, TaskNode>();
-    for (const task of tasks) {
-      if (task.status !== 'completed') {
-        unfinishedMap.set(task.id, task);
-      }
-    }
-
-    let criticalPath: { taskIds: string[]; taskTitles: string[]; length: number } = {
-      taskIds: [],
-      taskTitles: [],
-      length: 0
-    };
-
-    if (unfinishedMap.size > 0) {
-      const memoPath = new Map<string, string[]>();
-
-      const getLongestPath = (id: string): string[] => {
-        if (memoPath.has(id)) return memoPath.get(id)!;
-        const taskMetric = metrics.get(id);
-        const unfinishedDependents = (taskMetric?.directDependents ?? []).filter(depId => unfinishedMap.has(depId));
-
-        let bestChildPath: string[] = [];
-        for (const depId of unfinishedDependents) {
-          const childPath = getLongestPath(depId);
-          if (childPath.length > bestChildPath.length) {
-            bestChildPath = childPath;
-          }
-        }
-
-        const fullPath = [id, ...bestChildPath];
-        memoPath.set(id, fullPath);
-        return fullPath;
-      };
-
-      let bestPath: string[] = [];
-      for (const [id] of unfinishedMap.entries()) {
-        const path = getLongestPath(id);
-        if (path.length > bestPath.length) {
-          bestPath = path;
-        }
-      }
-
-      criticalPath = {
-        taskIds: bestPath,
-        taskTitles: bestPath.map(id => state.tasks[id]?.title ?? id),
-        length: bestPath.length
-      };
-    }
-
-    // Top active or pending bottlenecks by downstream dependent count
-    const bottlenecks = tasks
-      .filter(t => t.status !== 'completed')
-      .sort((a, b) => {
-        const countA = metrics.get(a.id)?.transitiveCount ?? 0;
-        const countB = metrics.get(b.id)?.transitiveCount ?? 0;
-        return countB - countA;
-      })
-      .slice(0, 5)
-      .map(t => ({
-        taskId: t.id,
-        title: t.title,
-        status: t.status,
-        claimedBy: t.claimedBy,
-        downstreamDependentCount: metrics.get(t.id)?.transitiveCount ?? 0,
-        ownedPaths: t.ownedPaths
-      }));
-
-    // File locks & contention risk
-    const fileLocks = ensureFileLocks(state);
-    const planLocks = Object.values(fileLocks).filter(l => l.planId === planId);
-    const activeLocksCount = planLocks.length;
-
-    let lockContentionRisk: 'low' | 'moderate' | 'high' = 'low';
-    if (failedOrBlockedTasks > 1 && activeLocksCount > 0) {
-      lockContentionRisk = 'high';
-    } else if (activeLocksCount >= 6 || (failedOrBlockedTasks > 0 && activeLocksCount > 0)) {
-      lockContentionRisk = 'moderate';
-    }
-
-    // Recommended next actions
-    const recommendedActions: PlanInsights['recommendedActions'] = [];
-
-    const troubledTasks = tasks.filter(t => t.status === 'blocked' || t.status === 'failed');
-    for (const troubled of troubledTasks) {
-      recommendedActions.push({
-        type: 'unblock_task',
-        priority: 'urgent',
-        message: `Task "${troubled.title}" is ${troubled.status} (${troubled.failureReason ?? 'no failure reason provided'}). Reopen or unblock to resume workflow.`,
-        targetTaskIds: [troubled.id]
-      });
-    }
-
-    if (plan.repairIterations >= plan.maxRepairIterations) {
-      recommendedActions.push({
-        type: 'escalate_budget',
-        priority: 'urgent',
-        message: `Plan reached repair iteration limit (${plan.repairIterations}/${plan.maxRepairIterations}). Escalate to human review before proceeding.`
-      });
-    }
-
-    const readyTasks = tasks.filter(task =>
-      task.status === 'pending' && task.dependsOn.every(depId => state.tasks[depId]?.status === 'completed')
-    );
-    if (readyTasks.length > 0) {
-      const sortedReady = [...readyTasks].sort((a, b) => {
-        const countA = metrics.get(a.id)?.transitiveCount ?? 0;
-        const countB = metrics.get(b.id)?.transitiveCount ?? 0;
-        return countB - countA;
-      });
-      const topReady = sortedReady[0]!;
-      recommendedActions.push({
-        type: 'delegate_ready_tasks',
-        priority: 'high',
-        message: `${sortedReady.length} task(s) ready for delegation. Priority critical path task: "${topReady.title}".`,
-        targetTaskIds: sortedReady.map(t => t.id)
-      });
-    }
-
-    if (completedTasks === totalTasks && totalTasks > 0) {
-      recommendedActions.push({
-        type: 'evaluate_gate',
-        priority: 'high',
-        message: 'All plan execution tasks are completed. Evaluate quality gate via craftrig_evaluate_quality_gate.'
-      });
-    }
-
-    return {
-      planId,
-      totalTasks,
-      completedTasks,
-      inProgressTasks,
-      pendingTasks,
-      failedOrBlockedTasks,
-      completionPercentage,
-      criticalPath,
-      bottlenecks,
-      activeLocksCount,
-      lockContentionRisk,
-      recommendedActions
-    };
+    return computePlanInsightsFromState(state, planId);
   }
 
   async claimTask(taskId: string, agentId: string, ownedPaths?: readonly string[], leaseTimeoutMs?: number): Promise<TaskNode> {
     if (!agentId.trim()) throw new ValidationError('agentId must not be empty.');
-    const fingerprints = ownedPaths ? await this.captureFingerprints(ownedPaths) : undefined;
+    const fingerprints = ownedPaths ? await capturePathFingerprints(ownedPaths, this.fileFingerprinter) : undefined;
     return this.repository.transact(state => {
       autoRecoverExpiredLeases(state);
       const task = state.tasks[taskId];
@@ -499,10 +183,7 @@ export class TaskService {
     });
   }
 
-  async claimReadyBatch(
-    planId: string,
-    claims: readonly BatchClaimItem[]
-  ): Promise<BatchClaimResult> {
+  async claimReadyBatch(planId: string, claims: readonly BatchClaimItem[]): Promise<BatchClaimResult> {
     if (claims.length === 0) throw new ValidationError('At least one claim request is required.');
     const preRead = await this.repository.read();
     const candidatePathsToFingerprint: string[] = [];
@@ -513,7 +194,7 @@ export class TaskService {
         : (t?.ownedPaths?.length ? t.ownedPaths : (claims.length > 1 ? (t?.recommendedPaths ?? []) : []));
       candidatePathsToFingerprint.push(...paths);
     }
-    const fingerprints = await this.captureFingerprints(candidatePathsToFingerprint);
+    const fingerprints = await capturePathFingerprints(candidatePathsToFingerprint, this.fileFingerprinter);
 
     return this.repository.transact(state => {
       autoRecoverExpiredLeases(state);
@@ -579,11 +260,7 @@ export class TaskService {
         state.plans[planId] = { ...plan, updatedAt: timestamp };
       }
 
-      return {
-        claimedTasks,
-        failedTasks,
-        acquiredLocks
-      };
+      return { claimedTasks, failedTasks, acquiredLocks };
     });
   }
 
@@ -597,19 +274,12 @@ export class TaskService {
 
       const timestamp = now();
       const leaseExpiresAt = new Date(Date.now() + extendMs).toISOString();
-      const updated: TaskNode = {
-        ...task,
-        updatedAt: timestamp,
-        leaseExpiresAt,
-        leaseTimeoutMs: extendMs
-      };
+      const updated: TaskNode = { ...task, updatedAt: timestamp, leaseExpiresAt, leaseTimeoutMs: extendMs };
       state.tasks[taskId] = updated;
 
       const fileLocks = ensureFileLocks(state);
       for (const lock of Object.values(fileLocks)) {
-        if (lock.taskId === taskId) {
-          lock.expiresAt = leaseExpiresAt;
-        }
+        if (lock.taskId === taskId) lock.expiresAt = leaseExpiresAt;
       }
 
       const plan = state.plans[task.planId];
@@ -621,7 +291,7 @@ export class TaskService {
   async acquireFileLocks(taskId: string, agentId: string, paths: readonly string[]): Promise<{ task: TaskNode; locks: FileLockRecord[] }> {
     if (!agentId.trim()) throw new ValidationError('agentId must not be empty.');
     if (paths.length === 0) throw new ValidationError('At least one workspace-relative path is required.');
-    const fingerprints = await this.captureFingerprints(paths);
+    const fingerprints = await capturePathFingerprints(paths, this.fileFingerprinter);
     return this.repository.transact(state => {
       const task = state.tasks[taskId];
       if (!task) throw new NotFoundError('Task', taskId);
@@ -670,114 +340,33 @@ export class TaskService {
     });
   }
 
-  async checkFileSync(input: {
-    paths: readonly string[];
-    taskId?: string;
-    agentId?: string;
-  }): Promise<FileSyncCheckResult> {
+  async checkFileSync(input: { paths: readonly string[]; taskId?: string; agentId?: string }): Promise<FileSyncCheckResult> {
     if (input.paths.length === 0) {
       throw new ValidationError('At least one workspace-relative path is required for checkFileSync.');
     }
-    const normalized = normalizeOwnedPaths(input.paths);
     const state = await this.repository.read();
-    const activeLocks = Object.values(state.fileLocks ?? {});
-    const files: FileSyncEntry[] = [];
+    return evaluateFileSyncEntries({
+      paths: input.paths,
+      activeLocks: Object.values(state.fileLocks ?? {}),
+      ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
+      ...(input.agentId !== undefined ? { agentId: input.agentId } : {}),
+      ...(this.fileFingerprinter ? { fileFingerprinter: this.fileFingerprinter } : {})
+    });
+  }
 
-    for (const candidate of normalized) {
-      const matchingLocks = activeLocks.filter(lock => pathsOverlap(candidate, lock.path));
-      const conflictingLock = matchingLocks.find(lock => {
-        if (input.taskId && lock.taskId === input.taskId) return false;
-        if (!input.taskId && input.agentId && lock.agentId === input.agentId) return false;
-        return true;
-      });
-      const ownLock = matchingLocks.find(lock =>
-        (input.taskId && lock.taskId === input.taskId) ||
-        (!input.taskId && input.agentId && lock.agentId === input.agentId)
-      );
-
-      const currentFingerprint = this.fileFingerprinter
-        ? await this.fileFingerprinter.capture(candidate).catch(() => null)
-        : null;
-      const baselineFingerprint = ownLock?.baselineFingerprint ?? null;
-
-      if (conflictingLock) {
-        files.push({
-          path: candidate,
-          status: 'locked_by_other_agent',
-          safeToWrite: false,
-          recoveryAction: 'wait_for_lock_owner',
-          lockOwner: { taskId: conflictingLock.taskId, agentId: conflictingLock.agentId, lockPath: conflictingLock.path },
-          baselineFingerprint,
-          currentFingerprint,
-          detail: `Locked by agent "${conflictingLock.agentId}" on task "${conflictingLock.taskId}" via "${conflictingLock.path}". Do not overwrite concurrently.`
-        });
-        continue;
-      }
-
-      if (baselineFingerprint && currentFingerprint) {
-        if (baselineFingerprint.exists && !currentFingerprint.exists) {
-          files.push({
-            path: candidate,
-            status: 'deleted_on_disk',
-            safeToWrite: false,
-            recoveryAction: 'reload_file_before_edit',
-            lockOwner: ownLock ? { taskId: ownLock.taskId, agentId: ownLock.agentId, lockPath: ownLock.path } : null,
-            baselineFingerprint,
-            currentFingerprint,
-            detail: 'File existed when lock was acquired but has been deleted on disk.'
-          });
-          continue;
-        }
-        if (baselineFingerprint.sha256 && currentFingerprint.sha256 && baselineFingerprint.sha256 !== currentFingerprint.sha256) {
-          files.push({
-            path: candidate,
-            status: 'drifted_on_disk',
-            safeToWrite: false,
-            recoveryAction: 'reload_file_before_edit',
-            lockOwner: ownLock ? { taskId: ownLock.taskId, agentId: ownLock.agentId, lockPath: ownLock.path } : null,
-            baselineFingerprint,
-            currentFingerprint,
-            detail: 'File content on disk changed since the lock baseline was captured (external editor/formatter/agent edit). Re-read the latest file before editing to prevent Compare/Overwrite conflicts.'
-          });
-          continue;
-        }
-      }
-
-      if (currentFingerprint && !currentFingerprint.exists) {
-        files.push({
-          path: candidate,
-          status: 'untracked_new',
-          safeToWrite: true,
-          recoveryAction: 'proceed',
-          lockOwner: ownLock ? { taskId: ownLock.taskId, agentId: ownLock.agentId, lockPath: ownLock.path } : null,
-          baselineFingerprint,
-          currentFingerprint,
-          detail: 'New file path with no active lock conflicts; safe to create.'
-        });
-        continue;
-      }
-
-      files.push({
-        path: candidate,
-        status: 'clean',
-        safeToWrite: true,
-        recoveryAction: 'proceed',
-        lockOwner: ownLock ? { taskId: ownLock.taskId, agentId: ownLock.agentId, lockPath: ownLock.path } : null,
-        baselineFingerprint,
-        currentFingerprint,
-        detail: 'No conflicting locks or external on-disk drift detected; safe to edit.'
-      });
-    }
-
-    const conflictsCount = files.filter(f => !f.safeToWrite).length;
-    return {
-      allSafeToWrite: conflictsCount === 0,
-      conflictsCount,
-      files,
-      guidance: conflictsCount === 0
-        ? 'All checked files are synchronized and safe to edit without Compare/Overwrite conflicts.'
-        : `${conflictsCount} file(s) have active lock conflicts or on-disk drift. Reload drifted files or wait for lock owners before saving.`
-    };
+  async inspectLocksHealth(planId?: string): Promise<{
+    locks: FileLockRecord[];
+    expiredLocks: FileLockRecord[];
+    driftedLocks: Array<{ path: string; status: 'drifted_on_disk' | 'deleted_on_disk'; detail: string }>;
+  }> {
+    const state = await this.repository.read();
+    const locks = Object.values(state.fileLocks ?? {})
+      .filter(lock => (planId ? lock.planId === planId : true))
+      .sort((a, b) => a.path.localeCompare(b.path));
+    const nowMs = Date.now();
+    const expiredLocks = locks.filter(l => l.expiresAt && nowMs > Date.parse(l.expiresAt));
+    const driftedLocks = await inspectLocksDrift(locks, this.fileFingerprinter);
+    return { locks, expiredLocks, driftedLocks };
   }
 
   async listFileLocks(filter?: ListFileLocksFilter): Promise<FileLockRecord[]> {
@@ -795,7 +384,6 @@ export class TaskService {
       const fileLocks = ensureFileLocks(state);
       const currentTime = Date.now();
       const recovered: FileLockRecord[] = [];
-
       autoRecoverExpiredLeases(state, currentTime);
 
       for (const [lockPath, lock] of Object.entries(fileLocks)) {
@@ -837,11 +425,18 @@ export class TaskService {
       if (!task) throw new NotFoundError('Task', taskId);
       if (task.status !== 'in_progress') throw new ConflictError(`Task must be in_progress before completion. Current: ${task.status}`);
       if (status !== 'completed' && !reason?.trim()) throw new ValidationError(`${status.toUpperCase()} requires a documented reason.`);
-      if (status === 'completed' && task.requiredEvidence && evidenceIds.length === 0) throw new ValidationError('This task requires at least one evidence record before it can be completed.');
+      if (status === 'completed' && task.requiredEvidence && evidenceIds.length === 0) {
+        throw new ValidationError('This task requires at least one evidence record before it can be completed.');
+      }
       const missing = evidenceIds.filter(id => !state.evidence[id]);
       if (missing.length) throw new ValidationError(`Unknown evidence IDs: ${missing.join(', ')}`);
-      const unrelated = evidenceIds.filter(id => { const item = state.evidence[id]!; return item.planId !== task.planId || (item.taskId !== null && item.taskId !== taskId); });
-      if (unrelated.length) throw new ValidationError(`Evidence must belong to this plan and may only be linked to this task: ${unrelated.join(', ')}`);
+      const unrelated = evidenceIds.filter(id => {
+        const item = state.evidence[id]!;
+        return item.planId !== task.planId || (item.taskId !== null && item.taskId !== taskId);
+      });
+      if (unrelated.length) {
+        throw new ValidationError(`Evidence must belong to this plan and may only be linked to this task: ${unrelated.join(', ')}`);
+      }
       releaseLocksForTasks(state, new Set([taskId]));
       const timestamp = now();
       const updated: TaskNode = {
@@ -858,17 +453,13 @@ export class TaskService {
       if (plan) {
         const telemetry = plan.telemetry ? { ...plan.telemetry } : undefined;
         if (telemetry && status === 'completed') {
-          if (task.executionMode === 'subagent') {
-            telemetry.subagentsSpawned += 1;
-          }
-          const packetTokens = task.estimatedPacketTokens ?? Math.max(80, Math.ceil((task.title.length + task.description.length + JSON.stringify(handoff ?? {}).length) / 4));
+          if (task.executionMode === 'subagent') telemetry.subagentsSpawned += 1;
+          const packetTokens =
+            task.estimatedPacketTokens ??
+            Math.max(80, Math.ceil((task.title.length + task.description.length + JSON.stringify(handoff ?? {}).length) / 4));
           telemetry.totalPacketTokens += packetTokens;
         }
-        state.plans[task.planId] = {
-          ...plan,
-          ...(telemetry ? { telemetry } : {}),
-          updatedAt: timestamp
-        };
+        state.plans[task.planId] = { ...plan, ...(telemetry ? { telemetry } : {}), updatedAt: timestamp };
       }
       return updated;
     });
@@ -919,27 +510,45 @@ export class TaskService {
   }
 
   async buildConventionalCommit(planId: string, overrides: CommitOverrides = {}): Promise<ConventionalCommitArtifact> {
-    const snapshot = await this.getPlan(planId);
-    const traceability = await this.getRequirementTraceability(planId);
+    const state = await this.repository.read();
+    const plan = state.plans[planId];
+    if (!plan) throw new NotFoundError('Plan', planId);
+    const snapshot = {
+      plan,
+      tasks: plan.taskIds.map(id => state.tasks[id]).filter((t): t is TaskNode => Boolean(t)),
+      checkpoints: plan.checkpointIds.map(id => state.checkpoints[`${plan.id}:${id}`]).filter((c): c is QualityCheckpoint => Boolean(c))
+    };
+    const traceability = computeRequirementTraceabilityFromState(state, planId);
     return buildPlanConventionalCommit(snapshot, traceability, this.gitChangesReader, overrides);
   }
 
-  async buildFinalFileSyncAudit(planId?: string, extraPaths: readonly string[] = []): Promise<FinalFileSyncAudit> {
+  async buildFinalFileSyncAudit(
+    planId?: string,
+    extraPaths: readonly string[] = [],
+    preloadedWorkingTree?: WorkingTreeChanges
+  ): Promise<FinalFileSyncAudit> {
+    const state = await this.repository.read();
     const candidatePaths: string[] = [...extraPaths];
-    let activeLocks: FileLockRecord[] = [];
+    let activeLocks: FileLockRecord[];
+
     if (planId) {
-      const snapshot = await this.getPlan(planId);
-      for (const task of snapshot.tasks) {
+      const plan = state.plans[planId];
+      if (!plan) throw new NotFoundError('Plan', planId);
+      for (const taskId of plan.taskIds) {
+        const task = state.tasks[taskId];
+        if (!task) continue;
         if (task.handoff?.changedFiles?.length) candidatePaths.push(...task.handoff.changedFiles);
         if (task.ownedPaths?.length) candidatePaths.push(...task.ownedPaths);
       }
-      activeLocks = await this.listFileLocks({ planId });
+      activeLocks = Object.values(state.fileLocks ?? {}).filter(l => l.planId === planId);
     } else {
-      activeLocks = await this.listFileLocks();
+      activeLocks = Object.values(state.fileLocks ?? {});
     }
+
     return buildFinalFileSyncAudit({
       candidatePaths,
       activeLocks,
+      ...(preloadedWorkingTree ? { preloadedWorkingTree } : {}),
       ...(this.gitChangesReader ? { gitChangesReader: this.gitChangesReader } : {}),
       ...(this.fileFingerprinter ? { fileFingerprinter: this.fileFingerprinter } : {})
     });
@@ -954,41 +563,49 @@ export class TaskService {
     fileSyncAudit?: FinalFileSyncAudit;
     finalOutputRequirement?: string;
   }> {
-    const snapshot = await this.getPlan(planId);
-    const evidence = await this.getEvidenceForPlan(planId);
-    const evidenceIds = new Set(evidence.map(item => item.id));
-    const { checkpoints, tasks } = snapshot;
-    const pendingTasks = tasks.filter(task => ['pending', 'in_progress'].includes(task.status)).map(task => `Task: ${task.title}`);
-    const failedTasks = tasks.filter(task => ['blocked', 'failed', 'cancelled'].includes(task.status)).map(task => `Task: ${task.title}`);
-    const missing = [
-      ...pendingTasks,
-      ...checkpoints.filter(item => item.required && item.status === 'pending').map(item => item.title)
-    ];
-    const failed = [
-      ...failedTasks,
-      ...checkpoints.filter(item => item.required && ['fail', 'blocked'].includes(item.status)).map(item => item.title)
-    ];
-    const invalidNA = checkpoints.filter(item => item.required && item.status === 'not_applicable' && !item.reason?.trim()).map(item => item.title);
-    const passWithoutEvidence = checkpoints.filter(item => item.required && item.status === 'pass' && (item.evidenceIds.length === 0 || item.evidenceIds.some(id => !evidenceIds.has(id)))).map(item => item.title);
-    const staleEvidence = checkpoints.filter(item => {
-      if (!item.required || item.status !== 'pass') return false;
-      return item.evidenceIds.some(id => {
-        const ev = evidence.find(e => e.id === id);
-        if (!ev || !ev.taskId) return false;
-        const linkedTask = tasks.find(t => t.id === ev.taskId);
-        return linkedTask && linkedTask.status !== 'completed';
-      });
-    }).map(item => `${item.title} (stale evidence linked to non-completed task)`);
-    const incomplete = missing.length + failed.length + invalidNA.length + passWithoutEvidence.length + staleEvidence.length > 0;
-    if (incomplete) {
-      return { status: 'blocked', missing, failed: [...failed, ...invalidNA, ...passWithoutEvidence, ...staleEvidence], checkpoints };
+    const state = await this.repository.read();
+    const plan = state.plans[planId];
+    if (!plan) throw new NotFoundError('Plan', planId);
+
+    const tasks = plan.taskIds.map(id => state.tasks[id]).filter((task): task is TaskNode => Boolean(task));
+    const checkpoints = plan.checkpointIds
+      .map(id => state.checkpoints[`${plan.id}:${id}`])
+      .filter((item): item is QualityCheckpoint => Boolean(item));
+    const evidence = Object.values(state.evidence).filter(item => item.planId === planId);
+
+    const check = evaluateGateChecks(tasks, checkpoints, evidence);
+    if (check.incomplete) {
+      return { status: 'blocked', missing: check.missing, failed: check.failed, checkpoints };
     }
-    const traceability = await this.getRequirementTraceability(planId);
-    const conventionalCommit = await buildPlanConventionalCommit(snapshot, traceability, this.gitChangesReader);
-    const fileSyncAudit = await this.buildFinalFileSyncAudit(planId, conventionalCommit.changedFiles);
+
+    const traceability = computeRequirementTraceabilityFromState(state, planId);
+    const workingTree = this.gitChangesReader
+      ? await this.gitChangesReader.readWorkingTreeChanges().catch(() => ({ isGitRepo: false, changedFiles: [], entries: [] }))
+      : { isGitRepo: false, changedFiles: [], entries: [] };
+
+    const conventionalCommit = await buildPlanConventionalCommit(
+      { plan, tasks, checkpoints },
+      traceability,
+      this.gitChangesReader,
+      { preloadedWorkingTree: workingTree }
+    );
+
+    const candidatePaths: string[] = [...conventionalCommit.changedFiles];
+    for (const task of tasks) {
+      if (task.handoff?.changedFiles?.length) candidatePaths.push(...task.handoff.changedFiles);
+      if (task.ownedPaths?.length) candidatePaths.push(...task.ownedPaths);
+    }
+    const activeLocks = Object.values(state.fileLocks ?? {}).filter(l => l.planId === planId);
+    const fileSyncAudit = await buildFinalFileSyncAudit({
+      candidatePaths,
+      activeLocks,
+      preloadedWorkingTree: workingTree,
+      ...(this.fileFingerprinter ? { fileFingerprinter: this.fileFingerprinter } : {})
+    });
+
     return {
       status: 'pass',
-      missing,
+      missing: check.missing,
       failed: [],
       checkpoints,
       conventionalCommit,
@@ -1001,7 +618,9 @@ export class TaskService {
     return this.repository.transact(state => {
       const plan = state.plans[planId];
       if (!plan) throw new NotFoundError('Plan', planId);
-      if (plan.repairIterations >= plan.maxRepairIterations) throw new ConflictError(`Repair budget exhausted (${plan.maxRepairIterations}). Escalate to human review.`);
+      if (plan.repairIterations >= plan.maxRepairIterations) {
+        throw new ConflictError(`Repair budget exhausted (${plan.maxRepairIterations}). Escalate to human review.`);
+      }
       const updated = { ...plan, repairIterations: plan.repairIterations + 1, updatedAt: now() };
       state.plans[planId] = updated;
       return { repairIterations: updated.repairIterations, maxRepairIterations: updated.maxRepairIterations };
@@ -1111,7 +730,7 @@ export class TaskService {
       }
 
       const targetDomain: WorkDomain = domainOverride ?? failedTask.domains[0] ?? 'frontend';
-      const profile = selectTaskEffortProfile('repair', targetDomain, 1);
+      const profile = selectTaskEffortProfile('repair', targetDomain);
       const timestamp = now();
       const repairId = randomUUID();
 
@@ -1145,7 +764,6 @@ export class TaskService {
         failureReason: null
       };
 
-      // Reopen failedTask so it now depends on repairTask
       releaseLocksForTasks(state, new Set([failedTaskId]));
       const reopenedTask: TaskNode = {
         ...failedTask,
@@ -1186,27 +804,7 @@ export class TaskService {
 
   async getRequirementTraceability(planId: string): Promise<RequirementTraceabilityEntry[]> {
     const state = await this.repository.read();
-    const plan = state.plans[planId];
-    if (!plan) throw new NotFoundError('Plan', planId);
-    const blueprint = plan.blueprintId ? state.blueprints?.[plan.blueprintId] : undefined;
-    if (!blueprint) return [];
-
-    const planTasks = plan.taskIds.map(id => state.tasks[id]).filter((t): t is TaskNode => Boolean(t));
-    return blueprint.requirements.map(req => {
-      const linkedTasks = planTasks.filter(t => (t.requirementIds ?? []).includes(req.id));
-      const completedTasks = linkedTasks.filter(t => t.status === 'completed');
-      const evidenceIds = [...new Set(completedTasks.flatMap(t => t.evidenceIds))];
-      return {
-        requirementId: req.id,
-        phaseId: req.phaseId,
-        title: req.title,
-        priority: req.priority,
-        taskIds: linkedTasks.map(t => t.id),
-        completedTaskIds: completedTasks.map(t => t.id),
-        evidenceIds,
-        verified: linkedTasks.length > 0 && completedTasks.length === linkedTasks.length && evidenceIds.length > 0
-      };
-    });
+    return computeRequirementTraceabilityFromState(state, planId);
   }
 
   async getProtectedEvidencePaths(): Promise<Set<string>> {
@@ -1234,8 +832,7 @@ export class TaskService {
     return this.repository.transact(state => {
       const plan = state.plans[planId];
       if (!plan) throw new NotFoundError('Plan', planId);
-      const taskSet = new Set(plan.taskIds);
-      releaseLocksForTasks(state, taskSet);
+      releaseLocksForTasks(state, new Set(plan.taskIds));
       let removedTasks = 0;
       for (const taskId of plan.taskIds) {
         if (state.tasks[taskId]) { delete state.tasks[taskId]; removedTasks++; }

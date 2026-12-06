@@ -2,14 +2,29 @@ import type { StartInterviewInput } from '../../application/blueprint-architect.
 import type { CreatePlanInput } from '../../application/task-planner.js';
 import type { ListFileLocksFilter } from '../../application/task-service.js';
 import type { AutonomyMode, BlueprintPresetId, InterviewMode } from '../../domain/blueprint.js';
-import type { ColorSchemeMode, InteractionAction, ScreenshotCaptureMode, SectionPolarityMode, ViewportProfile, VisualA11yAuditInput } from '../../domain/ports.js';
+import type {
+  ColorSchemeMode,
+  InteractionAction,
+  ScreenshotCaptureMode,
+  SectionPolarityMode,
+  ViewportProfile,
+  VisualA11yAuditInput
+} from '../../domain/ports.js';
 import type { WorkDomain } from '../../domain/models.js';
 
 /**
- * Shape emitted by the MCP/Zod adapter. With exactOptionalPropertyTypes,
- * optional input fields may be present with `undefined`, while domain inputs
- * represent absence by omitting the property entirely.
+ * Omit keys whose value is `undefined` so Zod/MCP inputs match `exactOptionalPropertyTypes`.
  */
+function stripUndefined<T extends Record<string, unknown>>(obj: T): {
+  [K in keyof T]: Exclude<T[K], undefined>;
+} {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(obj)) {
+    if (value !== undefined) out[key] = value;
+  }
+  return out as { [K in keyof T]: Exclude<T[K], undefined> };
+}
+
 export interface CreatePlanToolInput {
   title: string;
   request: string;
@@ -24,16 +39,9 @@ export interface ClaimTaskToolInput {
   leaseTimeoutMinutes?: number | undefined;
 }
 
-export interface ClaimReadyBatchItemToolInput {
-  taskId: string;
-  agentId: string;
-  ownedPaths?: string[] | undefined;
-  leaseTimeoutMinutes?: number | undefined;
-}
-
 export interface ClaimReadyBatchToolInput {
   planId: string;
-  claims: ClaimReadyBatchItemToolInput[];
+  claims: ClaimTaskToolInput[];
 }
 
 export interface ReleaseFileLocksToolInput {
@@ -55,73 +63,6 @@ export interface InteractionActionToolInput {
   timeoutMs?: number | undefined;
 }
 
-/** Convert transport input into the stricter application-layer contract. */
-export function toCreatePlanInput(input: CreatePlanToolInput): CreatePlanInput {
-  return {
-    title: input.title,
-    request: input.request,
-    ...(input.domains !== undefined ? { domains: input.domains } : {}),
-    ...(input.maxRepairIterations !== undefined
-      ? { maxRepairIterations: input.maxRepairIterations }
-      : {})
-  };
-}
-
-/** Remove absent ownedPaths before crossing into TaskService. */
-export function toClaimTaskInput(input: ClaimTaskToolInput): { taskId: string; agentId: string; ownedPaths?: string[]; leaseTimeoutMs?: number } {
-  return {
-    taskId: input.taskId,
-    agentId: input.agentId,
-    ...(input.ownedPaths !== undefined ? { ownedPaths: input.ownedPaths } : {}),
-    ...(input.leaseTimeoutMinutes !== undefined ? { leaseTimeoutMs: input.leaseTimeoutMinutes * 60 * 1000 } : {})
-  };
-}
-
-export function toClaimReadyBatchInput(input: ClaimReadyBatchToolInput): {
-  planId: string;
-  claims: Array<{ taskId: string; agentId: string; ownedPaths?: string[]; leaseTimeoutMs?: number }>;
-} {
-  return {
-    planId: input.planId,
-    claims: input.claims.map(claim => ({
-      taskId: claim.taskId,
-      agentId: claim.agentId,
-      ...(claim.ownedPaths !== undefined ? { ownedPaths: claim.ownedPaths } : {}),
-      ...(claim.leaseTimeoutMinutes !== undefined ? { leaseTimeoutMs: claim.leaseTimeoutMinutes * 60 * 1000 } : {})
-    }))
-  };
-}
-
-/** Remove absent paths before releasing file locks in TaskService. */
-export function toReleaseFileLocksInput(input: ReleaseFileLocksToolInput): { taskId: string; agentId: string; paths?: string[] } {
-  return {
-    taskId: input.taskId,
-    agentId: input.agentId,
-    ...(input.paths !== undefined ? { paths: input.paths } : {})
-  };
-}
-
-/** Remove absent filter fields before listing active file locks. */
-export function toListFileLocksFilter(input: ListFileLocksToolInput): ListFileLocksFilter {
-  return {
-    ...(input.planId !== undefined ? { planId: input.planId } : {}),
-    ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
-    ...(input.path !== undefined ? { path: input.path } : {})
-  };
-}
-
-/** Remove absent optional values before crossing into the domain port. */
-export function toInteractionActions(
-  actions: readonly InteractionActionToolInput[]
-): InteractionAction[] {
-  return actions.map(action => ({
-    action: action.action,
-    selector: action.selector,
-    ...(action.value !== undefined ? { value: action.value } : {}),
-    ...(action.timeoutMs !== undefined ? { timeoutMs: action.timeoutMs } : {})
-  }));
-}
-
 export interface VisualA11yToolInput {
   baseUrl: string;
   routes: string[];
@@ -135,26 +76,83 @@ export interface VisualA11yToolInput {
   captureScreenshots?: ScreenshotCaptureMode | undefined;
 }
 
-/** Normalize optional visual/a11y audit fields before crossing into BrowserInspectorPort. */
-export function toVisualA11yAuditInput(input: VisualA11yToolInput): VisualA11yAuditInput {
+export function toCreatePlanInput(input: CreatePlanToolInput): CreatePlanInput {
+  return stripUndefined({
+    title: input.title,
+    request: input.request,
+    domains: input.domains,
+    maxRepairIterations: input.maxRepairIterations
+  });
+}
+
+export function toClaimTaskInput(input: ClaimTaskToolInput): {
+  taskId: string;
+  agentId: string;
+  ownedPaths?: string[];
+  leaseTimeoutMs?: number;
+} {
+  return stripUndefined({
+    taskId: input.taskId,
+    agentId: input.agentId,
+    ownedPaths: input.ownedPaths,
+    leaseTimeoutMs: input.leaseTimeoutMinutes !== undefined ? input.leaseTimeoutMinutes * 60 * 1000 : undefined
+  });
+}
+
+export function toClaimReadyBatchInput(input: ClaimReadyBatchToolInput): {
+  planId: string;
+  claims: Array<{ taskId: string; agentId: string; ownedPaths?: string[]; leaseTimeoutMs?: number }>;
+} {
   return {
+    planId: input.planId,
+    claims: input.claims.map(toClaimTaskInput)
+  };
+}
+
+export function toReleaseFileLocksInput(input: ReleaseFileLocksToolInput): {
+  taskId: string;
+  agentId: string;
+  paths?: string[];
+} {
+  return stripUndefined({
+    taskId: input.taskId,
+    agentId: input.agentId,
+    paths: input.paths
+  });
+}
+
+export function toListFileLocksFilter(input: ListFileLocksToolInput): ListFileLocksFilter {
+  return stripUndefined({
+    planId: input.planId,
+    taskId: input.taskId,
+    path: input.path
+  });
+}
+
+export function toInteractionActions(actions: readonly InteractionActionToolInput[]): InteractionAction[] {
+  return actions.map(action =>
+    stripUndefined({
+      action: action.action,
+      selector: action.selector,
+      value: action.value,
+      timeoutMs: action.timeoutMs
+    })
+  );
+}
+
+export function toVisualA11yAuditInput(input: VisualA11yToolInput): VisualA11yAuditInput {
+  return stripUndefined({
     baseUrl: input.baseUrl,
     routes: input.routes,
     colorSchemes: input.colorSchemes,
     viewports: input.viewports ?? [],
-    ...(input.expectedSectionPolarity !== undefined
-      ? { expectedSectionPolarity: input.expectedSectionPolarity }
-      : {}),
-    ...(input.themeToggleSelector !== undefined
-      ? { themeToggleSelector: input.themeToggleSelector }
-      : {}),
-    ...(input.captureScreenshots !== undefined
-      ? { captureScreenshots: input.captureScreenshots }
-      : {}),
+    expectedSectionPolarity: input.expectedSectionPolarity,
+    themeToggleSelector: input.themeToggleSelector,
+    captureScreenshots: input.captureScreenshots,
     testReducedMotion: input.testReducedMotion,
     evidenceDirectory: input.evidenceDirectory,
     timeoutMs: input.timeoutMs
-  };
+  });
 }
 
 export function toStartInterviewInput(input: {
@@ -163,12 +161,12 @@ export function toStartInterviewInput(input: {
   mode?: InterviewMode | undefined;
   preset?: BlueprintPresetId | undefined;
 }): StartInterviewInput {
-  return {
+  return stripUndefined({
     initialIdea: input.initialIdea,
-    ...(input.title !== undefined ? { title: input.title } : {}),
-    ...(input.mode !== undefined ? { mode: input.mode } : {}),
-    ...(input.preset !== undefined ? { preset: input.preset } : {})
-  };
+    title: input.title,
+    mode: input.mode,
+    preset: input.preset
+  });
 }
 
 export function toAnswerInterviewInput(input: {
@@ -182,22 +180,22 @@ export function toAnswerInterviewInput(input: {
   skipWithDefaults?: string[];
   finalizeNow?: boolean;
 } {
-  return {
+  return stripUndefined({
     sessionId: input.sessionId,
     answers: input.answers,
-    ...(input.skipWithDefaults !== undefined ? { skipWithDefaults: input.skipWithDefaults } : {}),
-    ...(input.finalizeNow !== undefined ? { finalizeNow: input.finalizeNow } : {})
-  };
+    skipWithDefaults: input.skipWithDefaults,
+    finalizeNow: input.finalizeNow
+  });
 }
 
 export function toAutopilotNextOptions(input: {
   approvePhaseId?: string | undefined;
   maxWaveSize?: number | undefined;
 }): { approvePhaseId?: string; maxWaveSize?: number } {
-  return {
-    ...(input.approvePhaseId !== undefined ? { approvePhaseId: input.approvePhaseId } : {}),
-    ...(input.maxWaveSize !== undefined ? { maxWaveSize: input.maxWaveSize } : {})
-  };
+  return stripUndefined({
+    approvePhaseId: input.approvePhaseId,
+    maxWaveSize: input.maxWaveSize
+  });
 }
 
 export function toIngestBlueprintOptions(input: {
@@ -211,10 +209,10 @@ export function toIngestBlueprintOptions(input: {
   maxSubagentsPerWave?: number;
   tokenBudget?: number | null;
 } {
-  return {
-    ...(input.autonomyMode !== undefined ? { autonomyMode: input.autonomyMode } : {}),
-    ...(input.maxRepairIterations !== undefined ? { maxRepairIterations: input.maxRepairIterations } : {}),
-    ...(input.maxSubagentsPerWave !== undefined ? { maxSubagentsPerWave: input.maxSubagentsPerWave } : {}),
-    ...(input.tokenBudget !== undefined ? { tokenBudget: input.tokenBudget } : {})
-  };
+  return stripUndefined({
+    autonomyMode: input.autonomyMode,
+    maxRepairIterations: input.maxRepairIterations,
+    maxSubagentsPerWave: input.maxSubagentsPerWave,
+    tokenBudget: input.tokenBudget
+  });
 }

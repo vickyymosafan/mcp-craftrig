@@ -1,29 +1,35 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { AsyncMutex } from './async-mutex.js';
 
-class AsyncMutex {
-  private tail: Promise<void> = Promise.resolve();
-  async run<T>(operation: () => Promise<T> | T): Promise<T> {
-    let release!: () => void;
-    const gate = new Promise<void>(resolve => { release = resolve; });
-    const previous = this.tail;
-    this.tail = previous.then(() => gate);
-    await previous;
-    try { return await operation(); } finally { release(); }
+interface PathMutexEntry {
+  mutex: AsyncMutex;
+  pending: number;
+}
+
+const pathMutexes = new Map<string, PathMutexEntry>();
+
+async function withPathMutex<T>(targetPath: string, operation: () => Promise<T>): Promise<T> {
+  const key = path.resolve(targetPath).toLowerCase();
+  let entry = pathMutexes.get(key);
+  if (!entry) {
+    entry = { mutex: new AsyncMutex(), pending: 0 };
+    pathMutexes.set(key, entry);
+  }
+  entry.pending += 1;
+  try {
+    return await entry.mutex.run(operation);
+  } finally {
+    entry.pending -= 1;
+    if (entry.pending === 0 && pathMutexes.get(key) === entry) {
+      pathMutexes.delete(key);
+    }
   }
 }
 
-const pathMutexes = new Map<string, AsyncMutex>();
-
-function mutexForPath(targetPath: string): AsyncMutex {
-  const key = path.resolve(targetPath).toLowerCase();
-  let mutex = pathMutexes.get(key);
-  if (!mutex) {
-    mutex = new AsyncMutex();
-    pathMutexes.set(key, mutex);
-  }
-  return mutex;
+export function getActivePathMutexCount(): number {
+  return pathMutexes.size;
 }
 
 function sha256Of(data: Buffer): string {
@@ -83,7 +89,7 @@ export async function writeFileAtomicIfChanged(
   const nextHash = sha256Of(buffer);
   const skipIfUnchanged = options.skipIfUnchanged ?? true;
 
-  return mutexForPath(resolved).run(async () => {
+  return withPathMutex(resolved, async () => {
     if (skipIfUnchanged) {
       try {
         const existing = await readFile(resolved);

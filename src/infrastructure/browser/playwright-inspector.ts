@@ -21,6 +21,8 @@ import { computeMetricsHash, saveContentAddressedBlob } from '../persistence/evi
 import { evaluateDomVisualA11y, extractAxeFindings } from './visual-a11y-evaluator.js';
 import { auditWebGLCanvases, installWebGLTracker, WEBGL_SHADER_WARNING_PATTERN } from './webgl-audit.js';
 
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+
 async function captureLeanScreenshot(
   page: { screenshot(options: { type: 'jpeg'; quality: number; fullPage: boolean; animations?: 'disabled' | 'allow' }): Promise<Buffer> },
   evidenceDirectory: string,
@@ -38,6 +40,115 @@ async function captureLeanScreenshot(
   } catch {
     return null;
   }
+}
+
+async function installLoopbackGuard(
+  context: import('playwright').BrowserContext,
+  baseOrigin: string
+): Promise<void> {
+  await context.route('**/*', async routeRequest => {
+    if (!routeRequest.request().isNavigationRequest()) {
+      await routeRequest.continue();
+      return;
+    }
+    try {
+      const target = new URL(routeRequest.request().url());
+      if (!LOOPBACK_HOSTS.has(target.hostname) || target.origin !== baseOrigin) {
+        await routeRequest.abort('blockedbyclient');
+        return;
+      }
+      await routeRequest.continue();
+    } catch {
+      await routeRequest.abort('blockedbyclient');
+    }
+  });
+}
+
+async function collectCdpMetrics(
+  context: import('playwright').BrowserContext,
+  page: import('playwright').Page
+): Promise<ResponsiveViewportResult['cdpMetrics']> {
+  try {
+    const cdp = await context.newCDPSession(page);
+    try {
+      await cdp.send('Performance.enable').catch(() => {});
+      const perfData = await cdp.send('Performance.getMetrics').catch(() => null);
+      if (!perfData?.metrics) return null;
+      const m = new Map(perfData.metrics.map(x => [x.name, x.value]));
+      return {
+        jsHeapUsedSize: m.get('JSHeapUsedSize'),
+        jsHeapTotalSize: m.get('JSHeapTotalSize'),
+        nodes: m.get('Nodes'),
+        layoutCount: m.get('LayoutCount'),
+        recalcStyleCount: m.get('RecalcStyleCount')
+      };
+    } finally {
+      await cdp.detach().catch(() => {});
+    }
+  } catch {
+    return null;
+  }
+}
+
+async function navigateAndSettle(
+  page: import('playwright').Page,
+  targetUrl: string,
+  baseOrigin: string,
+  timeoutMs: number
+): Promise<{ response: import('playwright').Response | null; finalUrl: string }> {
+  const response = await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
+  await page.waitForLoadState('networkidle', { timeout: Math.min(timeoutMs, 3000) }).catch(() => undefined);
+  await page.evaluate(async () => {
+    if ('fonts' in document) {
+      await Promise.race([document.fonts.ready, new Promise(resolve => setTimeout(resolve, 1500))]);
+    }
+  });
+  const finalUrl = new URL(page.url());
+  if (finalUrl.origin !== baseOrigin) {
+    throw new Error(`Navigation escaped localhost origin: ${finalUrl.origin}`);
+  }
+  return { response, finalUrl: finalUrl.href };
+}
+
+function attachPageListeners(
+  page: import('playwright').Page,
+  options: { trackNetwork?: boolean; trackShaders?: boolean } = {}
+): {
+  consoleErrors: string[];
+  shaderWarnings: string[];
+  pageErrors: string[];
+  failedRequests: string[];
+  httpErrors: Array<{ status: number; url: string }>;
+} {
+  const consoleErrors: string[] = [];
+  const shaderWarnings: string[] = [];
+  const pageErrors: string[] = [];
+  const failedRequests: string[] = [];
+  const httpErrors: Array<{ status: number; url: string }> = [];
+
+  page.on('console', message => {
+    const text = message.text();
+    if (message.type() === 'error') consoleErrors.push(text);
+    if (
+      options.trackShaders &&
+      (message.type() === 'error' || message.type() === 'warning') &&
+      WEBGL_SHADER_WARNING_PATTERN.test(text)
+    ) {
+      shaderWarnings.push(text);
+    }
+  });
+  page.on('pageerror', error => pageErrors.push(error.message));
+
+  if (options.trackNetwork) {
+    page.on('requestfailed', request =>
+      failedRequests.push(`${request.method()} ${request.url()} :: ${request.failure()?.errorText ?? 'unknown'}`)
+    );
+    page.on('response', response => {
+      if (response.status() >= 400) httpErrors.push({ status: response.status(), url: response.url() });
+    });
+  }
+
+  return { consoleErrors, shaderWarnings, pageErrors, failedRequests, httpErrors };
 }
 
 const DEFAULT_VISUAL_A11Y_VIEWPORTS: ViewportProfile[] = [
@@ -62,11 +173,15 @@ const DEFAULT_VIEWPORTS = [
 ];
 
 function safeRoute(route: string): string {
-  if (!route.startsWith('/') || route.startsWith('//') || route.includes('\\')) throw new Error(`Route must be a local absolute path beginning with /: ${route}`);
+  if (!route.startsWith('/') || route.startsWith('//') || route.includes('\\')) {
+    throw new Error(`Route must be a local absolute path beginning with /: ${route}`);
+  }
   return route;
 }
 
-function slug(value: string): string { return value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60) || 'page'; }
+function slug(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60) || 'page';
+}
 
 const PERFORMANCE_ARGS = [
   '--disable-background-networking',
@@ -88,19 +203,20 @@ async function launchSmartBrowser(chromium: typeof import('playwright').chromium
     (c, i, a): c is string | undefined => a.indexOf(c) === i
   );
 
+  let lastError: unknown;
   for (const channel of candidates) {
     try {
       return await chromium.launch({
-        channel: channel as any,
+        ...(channel ? { channel } : {}),
         headless: true,
         args: PERFORMANCE_ARGS
       });
-    } catch {
-      // Continue to next fallback candidate
+    } catch (error) {
+      lastError = error;
     }
   }
 
-  return await chromium.launch({ headless: true, args: PERFORMANCE_ARGS });
+  throw lastError instanceof Error ? lastError : new Error('Failed to launch Chromium browser.');
 }
 
 class SharedBrowserPool {
@@ -110,13 +226,20 @@ class SharedBrowserPool {
   private semaphoreAvailable = 4;
   private readonly waitingQueue: Array<() => void> = [];
 
-  async runWithBrowser<T>(chromium: typeof import('playwright').chromium, fn: (browser: import('playwright').Browser) => Promise<T>): Promise<T> {
+  async runWithBrowser<T>(
+    chromium: typeof import('playwright').chromium,
+    fn: (browser: import('playwright').Browser) => Promise<T>
+  ): Promise<T> {
     await this.waitSemaphore();
+    let acquiredBrowser = false;
     try {
       const browser = await this.getBrowser(chromium);
+      acquiredBrowser = true;
       return await fn(browser);
     } finally {
-      this.releaseBrowser();
+      if (acquiredBrowser) {
+        this.releaseBrowser();
+      }
       this.releaseSemaphore();
     }
   }
@@ -140,25 +263,33 @@ class SharedBrowserPool {
     if (next) next();
   }
 
+  private launchTrackedBrowser(chromium: typeof import('playwright').chromium): Promise<import('playwright').Browser> {
+    const promise = launchSmartBrowser(chromium).catch(err => {
+      if (this.browserPromise === promise) {
+        this.browserPromise = null;
+      }
+      throw err;
+    });
+    this.browserPromise = promise;
+    return promise;
+  }
+
   private async getBrowser(chromium: typeof import('playwright').chromium): Promise<import('playwright').Browser> {
     if (this.idleTimer) {
       clearTimeout(this.idleTimer);
       this.idleTimer = null;
     }
-    this.activeCount++;
 
     if (!this.browserPromise) {
-      this.browserPromise = launchSmartBrowser(chromium).catch(err => {
-        this.browserPromise = null;
-        throw err;
-      });
+      this.launchTrackedBrowser(chromium);
     }
 
-    const browser = await this.browserPromise;
+    let browser = await this.browserPromise!;
     if (!browser.isConnected()) {
-      this.browserPromise = launchSmartBrowser(chromium);
-      return this.browserPromise;
+      browser = await this.launchTrackedBrowser(chromium);
     }
+
+    this.activeCount++;
     return browser;
   }
 
@@ -177,7 +308,7 @@ class SharedBrowserPool {
           }
         }
       }, 20000);
-      if (this.idleTimer.unref) this.idleTimer.unref();
+      this.idleTimer.unref?.();
     }
   }
 }
@@ -207,24 +338,21 @@ export class PlaywrightInspector implements BrowserInspectorPort {
     return sharedPool.runWithBrowser(chromium, async browser => {
       const context = await browser.newContext();
       try {
-        await context.route('**/*', async routeRequest => {
-          if (!routeRequest.request().isNavigationRequest()) { await routeRequest.continue(); return; }
-          try {
-            const target = new URL(routeRequest.request().url());
-            if (!['localhost', '127.0.0.1', '::1', '[::1]'].includes(target.hostname) || target.origin !== base.origin) { await routeRequest.abort('blockedbyclient'); return; }
-            await routeRequest.continue();
-          } catch { await routeRequest.abort('blockedbyclient'); }
-        });
+        await installLoopbackGuard(context, base.origin);
         const page = await context.newPage();
         await page.goto(base.href, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
-        const hrefs = await page.locator('a[href]').evaluateAll(anchors => anchors.map(anchor => (anchor as HTMLAnchorElement).href));
+        const hrefs = await page.locator('a[href]').evaluateAll(anchors =>
+          anchors.map(anchor => (anchor as HTMLAnchorElement).href)
+        );
         const routes = new Set<string>(['/']);
         for (const href of hrefs) {
           try {
             const target = new URL(href);
             if (target.origin !== base.origin) continue;
             routes.add(`${target.pathname}${target.search}`);
-          } catch { /* Ignore malformed links. */ }
+          } catch {
+            /* Ignore malformed links. */
+          }
         }
         return { baseUrl: base.href, routes: [...routes].sort(), discoveredAt: new Date().toISOString() };
       } finally {
@@ -264,37 +392,20 @@ export class PlaywrightInspector implements BrowserInspectorPort {
           serviceWorkers: 'block',
           bypassCSP: true
         });
-        await context.tracing.start({ screenshots: true, snapshots: true });
+        await context.tracing.start({ screenshots: true, snapshots: false });
+        await installLoopbackGuard(context, base.origin);
         await installWebGLTracker(context);
         const page = await context.newPage();
-        const consoleErrors: string[] = [];
-        const shaderWarnings: string[] = [];
-        const pageErrors: string[] = [];
-        const failedRequests: string[] = [];
-        const httpErrors: Array<{ status: number; url: string }> = [];
-        page.on('console', message => {
-          const text = message.text();
-          if (message.type() === 'error') consoleErrors.push(text);
-          if ((message.type() === 'error' || message.type() === 'warning') && WEBGL_SHADER_WARNING_PATTERN.test(text)) {
-            shaderWarnings.push(text);
-          }
+        const { consoleErrors, shaderWarnings, pageErrors, failedRequests, httpErrors } = attachPageListeners(page, {
+          trackNetwork: true,
+          trackShaders: true
         });
-        page.on('pageerror', error => pageErrors.push(error.message));
-        page.on('requestfailed', request => failedRequests.push(`${request.method()} ${request.url()} :: ${request.failure()?.errorText ?? 'unknown'}`));
-        page.on('response', response => { if (response.status() >= 400) httpErrors.push({ status: response.status(), url: response.url() }); });
-        await context.route('**/*', async routeRequest => {
-          if (!routeRequest.request().isNavigationRequest()) { await routeRequest.continue(); return; }
-          try {
-            const navigationUrl = new URL(routeRequest.request().url());
-            const isLoopback = ['localhost', '127.0.0.1', '::1', '[::1]'].includes(navigationUrl.hostname);
-            if (!isLoopback || navigationUrl.origin !== base.origin) { await routeRequest.abort('blockedbyclient'); return; }
-            await routeRequest.continue();
-          } catch { await routeRequest.abort('blockedbyclient'); }
-        });
+
         const caseDirectory = path.join(evidenceDirectory, runId, slug(route), viewport.name);
         const captureMode = input.captureScreenshots ?? 'failures-only';
         let screenshotPath: string | null = null;
         let screenshotBytes = 0;
+        let finalUrl = targetUrl.href;
         let metrics = {
           documentWidth: viewport.width,
           viewportWidth: viewport.width,
@@ -308,83 +419,99 @@ export class PlaywrightInspector implements BrowserInspectorPort {
         const issues: string[] = [];
         let cdpMetrics: ResponsiveViewportResult['cdpMetrics'] = null;
         let tracePath: string | null = null;
-        try {
-          const response = await page.goto(targetUrl.href, { waitUntil: 'domcontentloaded', timeout: input.timeoutMs });
-          await page.waitForLoadState('networkidle', { timeout: Math.min(input.timeoutMs, 3000) }).catch(() => undefined);
-          await page.evaluate(async () => { if ('fonts' in document) await Promise.race([document.fonts.ready, new Promise(resolve => setTimeout(resolve, 1500))]); });
-          const finalUrl = new URL(page.url());
-          if (finalUrl.origin !== base.origin) throw new Error(`Navigation escaped localhost origin: ${finalUrl.origin}`);
-          if (response && response.status() >= 400) issues.push(`Route returned HTTP ${response.status()}.`);
 
-          try {
-            const cdp = await context.newCDPSession(page);
-            await cdp.send('Performance.enable').catch(() => {});
-            const perfData = await cdp.send('Performance.getMetrics').catch(() => null);
-            if (perfData?.metrics) {
-              const m = new Map(perfData.metrics.map(x => [x.name, x.value]));
-              cdpMetrics = {
-                jsHeapUsedSize: m.get('JSHeapUsedSize'),
-                jsHeapTotalSize: m.get('JSHeapTotalSize'),
-                nodes: m.get('Nodes'),
-                layoutCount: m.get('LayoutCount'),
-                recalcStyleCount: m.get('RecalcStyleCount')
-              };
-            }
-            await cdp.detach().catch(() => {});
-          } catch {
-            // CDP fallback
-          }
+        try {
+          const nav = await navigateAndSettle(page, targetUrl.href, base.origin, input.timeoutMs);
+          finalUrl = nav.finalUrl;
+          if (nav.response && nav.response.status() >= 400) issues.push(`Route returned HTTP ${nav.response.status()}.`);
+          cdpMetrics = await collectCdpMetrics(context, page);
 
           metrics = await page.evaluate((allowedSelectors: string[]) => {
             const doc = document.documentElement;
             const viewportWidth = window.innerWidth;
             const documentWidth = Math.max(doc.scrollWidth, document.body?.scrollWidth ?? 0);
-            const isAllowed = (element: Element) => allowedSelectors.some(selector => { try { return element.matches(selector) || Boolean(element.closest(selector)); } catch { return false; } });
+            const isAllowed = (element: Element) =>
+              allowedSelectors.some(selector => {
+                try {
+                  return element.matches(selector) || Boolean(element.closest(selector));
+                } catch {
+                  return false;
+                }
+              });
+            const describe = (el: Element) =>
+              el.tagName.toLowerCase() +
+              (el.id ? `#${el.id}` : '') +
+              (el.classList.length ? `.${Array.from(el.classList).slice(0, 2).join('.')}` : '');
+            const hasBackdropFilter = (s: CSSStyleDeclaration) => {
+              const bf = s.backdropFilter || (s as unknown as Record<string, string>).webkitBackdropFilter;
+              return Boolean(bf && bf !== 'none');
+            };
+
             const overflowElements: Array<{ selector: string; scrollWidth: number; clientWidth: number }> = [];
             const outOfBoundsElements: Array<{ selector: string; left: number; right: number; width: number }> = [];
-            for (const element of Array.from(document.querySelectorAll<HTMLElement>('body *'))) {
-              if (isAllowed(element)) continue;
-              const style = getComputedStyle(element);
-              if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0 || element.closest('[aria-hidden="true"], [inert]')) continue;
-              const rect = element.getBoundingClientRect();
-              if (rect.width <= 0 || rect.height <= 0) continue;
-              if (element.scrollWidth > element.clientWidth + 3 && ['auto', 'scroll'].includes(style.overflowX)) {
-                overflowElements.push({ selector: element.tagName.toLowerCase() + (element.id ? `#${element.id}` : '') + (element.classList.length ? `.${Array.from(element.classList).slice(0, 2).join('.')}` : ''), scrollWidth: element.scrollWidth, clientWidth: element.clientWidth });
-              }
-              if (rect.left < -2 || rect.right > viewportWidth + 2) {
-                outOfBoundsElements.push({ selector: element.tagName.toLowerCase() + (element.id ? `#${element.id}` : '') + (element.classList.length ? `.${Array.from(element.classList).slice(0, 2).join('.')}` : ''), left: Math.round(rect.left), right: Math.round(rect.right), width: Math.round(rect.width) });
-              }
-            }
             const brokenImages: string[] = [];
-            for (const img of Array.from(document.querySelectorAll<HTMLImageElement>('img'))) {
-              if (img.complete && img.naturalWidth === 0) {
-                const src = img.currentSrc || img.src || img.getAttribute('src') || 'unknown';
-                brokenImages.push(src);
-              }
-            }
 
             const bodyStyle = document.body ? getComputedStyle(document.body) : null;
             const docStyle = getComputedStyle(doc);
-            const bodyOverflowXHidden = (bodyStyle?.overflowX === 'hidden') || (docStyle.overflowX === 'hidden');
+            const bodyOverflowXHidden = bodyStyle?.overflowX === 'hidden' || docStyle.overflowX === 'hidden';
+            let backdropFilterCount =
+              (hasBackdropFilter(docStyle) ? 1 : 0) + (bodyStyle && hasBackdropFilter(bodyStyle) ? 1 : 0);
 
-            let backdropFilterCount = 0;
-            for (const el of Array.from(document.querySelectorAll<HTMLElement>('*'))) {
-              const s = getComputedStyle(el);
-              const bf = s.backdropFilter || (s as Record<string, any>).webkitBackdropFilter;
-              if (bf && bf !== 'none') backdropFilterCount++;
+            for (const element of Array.from(document.querySelectorAll<HTMLElement>('body *'))) {
+              const style = getComputedStyle(element);
+              if (hasBackdropFilter(style)) backdropFilterCount++;
+
+              if (element.tagName === 'IMG') {
+                const img = element as HTMLImageElement;
+                if (img.complete && img.naturalWidth === 0 && brokenImages.length < 10) {
+                  brokenImages.push(img.currentSrc || img.src || img.getAttribute('src') || 'unknown');
+                }
+              }
+
+              if (isAllowed(element)) continue;
+              if (
+                style.display === 'none' ||
+                style.visibility === 'hidden' ||
+                Number(style.opacity) === 0 ||
+                element.closest('[aria-hidden="true"], [inert]')
+              ) {
+                continue;
+              }
+              const rect = element.getBoundingClientRect();
+              if (rect.width <= 0 || rect.height <= 0) continue;
+              if (element.scrollWidth > element.clientWidth + 3 && ['auto', 'scroll'].includes(style.overflowX)) {
+                if (overflowElements.length < 30) {
+                  overflowElements.push({
+                    selector: describe(element),
+                    scrollWidth: element.scrollWidth,
+                    clientWidth: element.clientWidth
+                  });
+                }
+              }
+              if (rect.left < -2 || rect.right > viewportWidth + 2) {
+                if (outOfBoundsElements.length < 30) {
+                  outOfBoundsElements.push({
+                    selector: describe(element),
+                    left: Math.round(rect.left),
+                    right: Math.round(rect.right),
+                    width: Math.round(rect.width)
+                  });
+                }
+              }
             }
 
             return {
               documentWidth,
               viewportWidth,
               horizontalOverflow: Math.max(0, documentWidth - viewportWidth),
-              overflowElements: overflowElements.slice(0, 30),
-              outOfBoundsElements: outOfBoundsElements.slice(0, 30),
-              brokenImages: brokenImages.slice(0, 10),
+              overflowElements,
+              outOfBoundsElements,
+              brokenImages,
               bodyOverflowXHidden,
               backdropFilterCount
             };
           }, input.allowedOverflowSelectors);
+
           if (metrics.horizontalOverflow > 1) issues.push(`Document has ${metrics.horizontalOverflow}px horizontal overflow.`);
           if (metrics.bodyOverflowXHidden) issues.push('Smoothness defect: <body> or <html> has overflow-x: hidden which breaks compositor fast-path scrolling; use overflow-x: clip instead.');
           if (metrics.backdropFilterCount > 8) issues.push(`Performance defect: ${metrics.backdropFilterCount} elements with backdrop-filter detected; excessive blur on scrolling elements exhausts GPU fillrate.`);
@@ -393,7 +520,9 @@ export class PlaywrightInspector implements BrowserInspectorPort {
           if (consoleErrors.length) issues.push(`${consoleErrors.length} browser console error(s).`);
           if (pageErrors.length) issues.push(`${pageErrors.length} uncaught page error(s).`);
           if (httpErrors.some(item => new URL(item.url).origin === base.origin)) issues.push('One or more same-origin requests returned HTTP 4xx/5xx.');
-          const localFailedRequests = failedRequests.filter(value => { try { return new URL(value.match(/https?:\/\/\S+/)?.[0] ?? '').origin === base.origin; } catch { return false; } });
+          const localFailedRequests = failedRequests.filter(value => {
+            try { return new URL(value.match(/https?:\/\/\S+/)?.[0] ?? '').origin === base.origin; } catch { return false; }
+          });
           if (localFailedRequests.length) issues.push(`${localFailedRequests.length} same-origin request(s) failed.`);
 
           const webglAudit = await auditWebGLCanvases(page, shaderWarnings);
@@ -416,7 +545,7 @@ export class PlaywrightInspector implements BrowserInspectorPort {
           }
           await context.close();
         }
-        const finalUrl = page.url();
+
         const passed = issues.length === 0;
         const metricsHash = computeMetricsHash({
           route,
@@ -477,35 +606,33 @@ export class PlaywrightInspector implements BrowserInspectorPort {
     const captureMode = input.captureScreenshots ?? 'failures-only';
     let screenshotPath: string | null = null;
     let screenshotBytes = 0;
-    const consoleErrors: string[] = [];
-    const pageErrors: string[] = [];
-    const failedRequests: string[] = [];
-    const httpErrors: Array<{ status: number; url: string }> = [];
 
     return sharedPool.runWithBrowser(chromium, async browser => {
       const context = await browser.newContext({ serviceWorkers: 'block', bypassCSP: true });
+      const page = await context.newPage();
+      const { consoleErrors, pageErrors, failedRequests, httpErrors } = attachPageListeners(page, {
+        trackNetwork: true
+      });
       try {
-        await context.route('**/*', async routeRequest => {
-          if (!routeRequest.request().isNavigationRequest()) { await routeRequest.continue(); return; }
-          try {
-            const navigationUrl = new URL(routeRequest.request().url());
-            if (!['localhost', '127.0.0.1', '::1', '[::1]'].includes(navigationUrl.hostname) || navigationUrl.origin !== base.origin) { await routeRequest.abort('blockedbyclient'); return; }
-            await routeRequest.continue();
-          } catch { await routeRequest.abort('blockedbyclient'); }
-        });
-        const page = await context.newPage();
-        page.on('console', message => { if (message.type() === 'error') consoleErrors.push(message.text()); });
-        page.on('pageerror', error => pageErrors.push(error.message));
-        page.on('requestfailed', request => failedRequests.push(`${request.method()} ${request.url()} :: ${request.failure()?.errorText ?? 'unknown'}`));
-        page.on('response', response => { if (response.status() >= 400) httpErrors.push({ status: response.status(), url: response.url() }); });
+        await installLoopbackGuard(context, base.origin);
         await page.goto(target.href, { waitUntil: 'domcontentloaded', timeout: input.timeoutMs });
         for (const action of input.actions) {
           try {
             const locator = page.locator(action.selector).first();
             const timeout = action.timeoutMs ?? input.timeoutMs;
             if (!input.allowRiskyActions) {
-              const targetDescription = await locator.evaluate(element => [element.textContent, element.getAttribute('aria-label'), element.getAttribute('name'), element.getAttribute('type'), element.getAttribute('data-testid')].filter(Boolean).join(' ')).catch(() => '');
-              if (/delete|remove|purchase|checkout|pay|submit|logout|sign.?out/i.test(`${action.selector} ${targetDescription}`)) throw new Error('Potentially destructive target blocked. Set allowRiskyActions=true only for an isolated test environment.');
+              const targetDescription = await locator.evaluate(element =>
+                [
+                  element.textContent,
+                  element.getAttribute('aria-label'),
+                  element.getAttribute('name'),
+                  element.getAttribute('type'),
+                  element.getAttribute('data-testid')
+                ].filter(Boolean).join(' ')
+              ).catch(() => '');
+              if (/delete|remove|purchase|checkout|pay|submit|logout|sign.?out/i.test(`${action.selector} ${targetDescription}`)) {
+                throw new Error('Potentially destructive target blocked. Set allowRiskyActions=true only for an isolated test environment.');
+              }
             }
             switch (action.action) {
               case 'click': await locator.click({ timeout }); break;
@@ -536,10 +663,20 @@ export class PlaywrightInspector implements BrowserInspectorPort {
       }
       const finishedAt = new Date().toISOString();
       const localHttpErrors = httpErrors.filter(item => new URL(item.url).origin === base.origin);
-      const localFailedRequests = failedRequests.filter(value => { try { return new URL(value.match(/https?:\/\/\S+/)?.[0] ?? '').origin === base.origin; } catch { return false; } });
-      const passed = steps.every(step => step.status === 'pass') && consoleErrors.length === 0 && pageErrors.length === 0 && localHttpErrors.length === 0 && localFailedRequests.length === 0;
+      const localFailedRequests = failedRequests.filter(value => {
+        try { return new URL(value.match(/https?:\/\/\S+/)?.[0] ?? '').origin === base.origin; } catch { return false; }
+      });
+      const passed =
+        steps.every(step => step.status === 'pass') &&
+        consoleErrors.length === 0 &&
+        pageErrors.length === 0 &&
+        localHttpErrors.length === 0 &&
+        localFailedRequests.length === 0;
       const metricsHash = computeMetricsHash({ route, passed, steps });
-      const report: InteractionScenarioReport = { runId, route, passed, startedAt, finishedAt, steps, consoleErrors, pageErrors, failedRequests, httpErrors, screenshotPath, screenshotBytes, metricsHash, reportPath: path.join(directory, 'interaction-report.json') };
+      const report: InteractionScenarioReport = {
+        runId, route, passed, startedAt, finishedAt, steps, consoleErrors, pageErrors, failedRequests, httpErrors,
+        screenshotPath, screenshotBytes, metricsHash, reportPath: path.join(directory, 'interaction-report.json')
+      };
       await writeFileAtomicIfChanged(report.reportPath, JSON.stringify(report, null, 2), { skipIfUnchanged: true });
       return report;
     });
@@ -584,36 +721,20 @@ export class PlaywrightInspector implements BrowserInspectorPort {
           serviceWorkers: 'block',
           bypassCSP: true
         });
-        await context.tracing.start({ screenshots: true, snapshots: true });
-        await context.route('**/*', async routeRequest => {
-          if (!routeRequest.request().isNavigationRequest()) { await routeRequest.continue(); return; }
-          try {
-            const navigationUrl = new URL(routeRequest.request().url());
-            const isLoopback = ['localhost', '127.0.0.1', '::1', '[::1]'].includes(navigationUrl.hostname);
-            if (!isLoopback || navigationUrl.origin !== base.origin) { await routeRequest.abort('blockedbyclient'); return; }
-            await routeRequest.continue();
-          } catch { await routeRequest.abort('blockedbyclient'); }
-        });
-
+        await context.tracing.start({ screenshots: true, snapshots: false });
+        await installLoopbackGuard(context, base.origin);
         await installWebGLTracker(context);
         const page = await context.newPage();
-        const consoleErrors: string[] = [];
-        const shaderWarnings: string[] = [];
-        const pageErrors: string[] = [];
-        page.on('console', message => {
-          const text = message.text();
-          if (message.type() === 'error') consoleErrors.push(text);
-          if ((message.type() === 'error' || message.type() === 'warning') && WEBGL_SHADER_WARNING_PATTERN.test(text)) {
-            shaderWarnings.push(text);
-          }
+        const { consoleErrors, shaderWarnings, pageErrors } = attachPageListeners(page, {
+          trackShaders: true
         });
-        page.on('pageerror', error => pageErrors.push(error.message));
 
         const caseDirectory = path.join(evidenceDirectory, runId, slug(route), colorScheme, viewport.name);
         await mkdir(caseDirectory, { recursive: true });
         const captureMode = input.captureScreenshots ?? 'failures-only';
         let screenshotPath: string | null = null;
         let screenshotBytes = 0;
+        let finalUrl = targetUrl.href;
         const ariaSnapshotPath = path.join(caseDirectory, 'aria-snapshot.yml');
 
         const issues: string[] = [];
@@ -631,32 +752,10 @@ export class PlaywrightInspector implements BrowserInspectorPort {
         let tracePath: string | null = null;
 
         try {
-          const response = await page.goto(targetUrl.href, { waitUntil: 'domcontentloaded', timeout: input.timeoutMs });
-          await page.waitForLoadState('networkidle', { timeout: Math.min(input.timeoutMs, 3000) }).catch(() => undefined);
-          await page.evaluate(async () => { if ('fonts' in document) await Promise.race([document.fonts.ready, new Promise(resolve => setTimeout(resolve, 1500))]); });
-
-          const finalUrl = new URL(page.url());
-          if (finalUrl.origin !== base.origin) throw new Error(`Navigation escaped localhost origin: ${finalUrl.origin}`);
-          if (response && response.status() >= 400) issues.push(`Route returned HTTP ${response.status()}.`);
-
-          try {
-            const cdp = await context.newCDPSession(page);
-            await cdp.send('Performance.enable').catch(() => {});
-            const perfData = await cdp.send('Performance.getMetrics').catch(() => null);
-            if (perfData?.metrics) {
-              const m = new Map(perfData.metrics.map(x => [x.name, x.value]));
-              cdpMetrics = {
-                jsHeapUsedSize: m.get('JSHeapUsedSize'),
-                jsHeapTotalSize: m.get('JSHeapTotalSize'),
-                nodes: m.get('Nodes'),
-                layoutCount: m.get('LayoutCount'),
-                recalcStyleCount: m.get('RecalcStyleCount')
-              };
-            }
-            await cdp.detach().catch(() => {});
-          } catch {
-            // CDP fallback
-          }
+          const nav = await navigateAndSettle(page, targetUrl.href, base.origin, input.timeoutMs);
+          finalUrl = nav.finalUrl;
+          if (nav.response && nav.response.status() >= 400) issues.push(`Route returned HTTP ${nav.response.status()}.`);
+          cdpMetrics = await collectCdpMetrics(context, page);
 
           const axeResults = await new AxeBuilder({ page: page as any })
             .withTags(['wcag2a', 'wcag2aa', 'wcag21aa', 'wcag22aa'])
@@ -753,7 +852,7 @@ export class PlaywrightInspector implements BrowserInspectorPort {
           route,
           colorScheme,
           viewport,
-          finalUrl: targetUrl.href,
+          finalUrl,
           axeViolations,
           contrastIssues,
           incompleteContrast,
@@ -777,11 +876,11 @@ export class PlaywrightInspector implements BrowserInspectorPort {
         };
       });
 
-      // Optional interactive theme-toggle verification on the first route
       if (input.themeToggleSelector) {
         const toggleContext = await browser.newContext({ colorScheme: colorSchemes[0] ?? 'light', serviceWorkers: 'block', bypassCSP: true });
-        const togglePage = await toggleContext.newPage();
         try {
+          await installLoopbackGuard(toggleContext, base.origin);
+          const togglePage = await toggleContext.newPage();
           const firstUrl = new URL(safeRoute(routes[0] ?? '/'), base);
           await togglePage.goto(firstUrl.href, { waitUntil: 'domcontentloaded', timeout: input.timeoutMs });
           const readThemeState = () => togglePage.evaluate(() => {

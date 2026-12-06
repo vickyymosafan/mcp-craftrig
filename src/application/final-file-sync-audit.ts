@@ -1,5 +1,10 @@
 import type { FileLockRecord } from '../domain/models.js';
-import type { FileFingerprinterPort, GitChangesReaderPort, GitFileChangeEntry } from '../domain/ports.js';
+import type {
+  FileFingerprinterPort,
+  GitChangesReaderPort,
+  GitFileChangeEntry,
+  WorkingTreeChanges
+} from '../domain/ports.js';
 import { normalizeOwnedPaths, pathsOverlap } from '../domain/file-ownership.js';
 
 export type AuditedFileStatus =
@@ -36,6 +41,20 @@ export interface FinalFileSyncAudit {
 }
 
 const MAX_AUDITED_FILES = 50;
+const FINGERPRINT_CONCURRENCY = 8;
+
+async function mapBounded<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (nextIndex < items.length) {
+      const idx = nextIndex++;
+      results[idx] = await fn(items[idx]!);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
 
 function isInternalRigPath(relativePath: string): boolean {
   const lower = relativePath.toLowerCase();
@@ -52,15 +71,17 @@ export async function buildFinalFileSyncAudit(options: {
   activeLocks?: readonly FileLockRecord[];
   gitChangesReader?: GitChangesReaderPort;
   fileFingerprinter?: FileFingerprinterPort;
+  preloadedWorkingTree?: WorkingTreeChanges;
 }): Promise<FinalFileSyncAudit> {
   const checkedAt = new Date().toISOString();
-  const workingTree = options.gitChangesReader
-    ? await options.gitChangesReader.readWorkingTreeChanges().catch(() => ({
-        isGitRepo: false,
-        changedFiles: [],
-        entries: [] as GitFileChangeEntry[]
-      }))
-    : { isGitRepo: false, changedFiles: [], entries: [] as GitFileChangeEntry[] };
+  const workingTree = options.preloadedWorkingTree
+    ?? (options.gitChangesReader
+      ? await options.gitChangesReader.readWorkingTreeChanges().catch(() => ({
+          isGitRepo: false,
+          changedFiles: [],
+          entries: [] as GitFileChangeEntry[]
+        }))
+      : { isGitRepo: false, changedFiles: [], entries: [] as GitFileChangeEntry[] });
 
   const gitEntryByLower = new Map<string, GitFileChangeEntry>();
   for (const entry of workingTree.entries ?? []) {
@@ -102,11 +123,16 @@ export async function buildFinalFileSyncAudit(options: {
   const unmergedConflictFiles: string[] = [];
   const driftedLockFiles: string[] = [];
 
-  for (const relPath of normalizedPaths) {
+  const fingerprints = options.fileFingerprinter
+    ? await mapBounded(normalizedPaths, FINGERPRINT_CONCURRENCY, relPath =>
+        options.fileFingerprinter!.capture(relPath).catch(() => null)
+      )
+    : normalizedPaths.map(() => null);
+
+  for (let i = 0; i < normalizedPaths.length; i++) {
+    const relPath = normalizedPaths[i]!;
     const gitEntry = gitEntryByLower.get(relPath.toLowerCase());
-    const fingerprint = options.fileFingerprinter
-      ? await options.fileFingerprinter.capture(relPath).catch(() => null)
-      : null;
+    const fingerprint = fingerprints[i] ?? null;
 
     // Skip directories (e.g., directory-level ownedPaths like "src/components") unless missing
     if (fingerprint && fingerprint.exists && fingerprint.sha256 === null && fingerprint.size === 0) {

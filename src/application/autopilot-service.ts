@@ -455,9 +455,10 @@ export class AutopilotService {
     // 6. All tasks completed -> evaluate quality gate
     const gate = await this.taskService.evaluateGate(planId);
     if (gate.status === 'pass') {
-      const snapshot = await this.taskService.getPlan(planId);
-      const conventionalCommit = gate.conventionalCommit ?? await buildPlanConventionalCommit(snapshot, traceability, this.gitChangesReader);
-      const fileSyncAudit = gate.fileSyncAudit ?? await this.taskService.buildFinalFileSyncAudit(planId, conventionalCommit.changedFiles);
+      const conventionalCommit = gate.conventionalCommit
+        ?? await buildPlanConventionalCommit(await this.taskService.getPlan(planId), traceability, this.gitChangesReader);
+      const fileSyncAudit = gate.fileSyncAudit
+        ?? await this.taskService.buildFinalFileSyncAudit(planId, conventionalCommit.changedFiles);
       return {
         planId,
         state: 'done',

@@ -173,8 +173,6 @@ export const QUALITY_DIMENSIONS = [
   { id: 'final-regression', title: 'Final Regression', required: true }
 ] as const;
 
-export type QualityDimensionId = typeof QUALITY_DIMENSIONS[number]['id'];
-
 export interface PlanInsights {
   planId: string;
   totalTasks: number;

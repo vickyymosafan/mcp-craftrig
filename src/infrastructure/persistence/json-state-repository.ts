@@ -1,19 +1,8 @@
 import { readFile, stat } from 'node:fs/promises';
 import { EMPTY_STATE, type HarnessState } from '../../domain/models.js';
 import type { StateRepository, StorageStats } from '../../domain/ports.js';
+import { AsyncMutex } from './async-mutex.js';
 import { writeFileAtomicIfChanged } from './atomic-file-writer.js';
-
-class AsyncMutex {
-  private tail: Promise<void> = Promise.resolve();
-  async run<T>(operation: () => Promise<T> | T): Promise<T> {
-    let release!: () => void;
-    const gate = new Promise<void>(resolve => { release = resolve; });
-    const previous = this.tail;
-    this.tail = previous.then(() => gate);
-    await previous;
-    try { return await operation(); } finally { release(); }
-  }
-}
 
 export class JsonStateRepository implements StateRepository {
   private readonly mutex = new AsyncMutex();
