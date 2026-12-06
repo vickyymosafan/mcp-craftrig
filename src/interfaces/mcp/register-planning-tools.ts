@@ -2,6 +2,7 @@ import path from 'node:path';
 import * as z from 'zod/v4';
 import { buildPlanConventionalCommit } from '../../application/commit-message-builder.js';
 import { parseMarkdownBlueprint } from '../../application/blueprint-parser.js';
+import { computeRequirementTraceabilityFromSlice } from '../../application/plan-analytics.js';
 import { archivePlanSnapshot, enforceEvidenceQuota } from '../../infrastructure/persistence/evidence-store.js';
 import type { ProjectBlueprint } from '../../domain/blueprint.js';
 import {
@@ -27,7 +28,7 @@ export function registerPlanningTools(ctx: McpRegistrationContext): void {
   const { deps, autopilot, evidenceQuotaBytes, registerCraftrigTool, readWorkingTreeOnce } = ctx;
 
   registerCraftrigTool('start_blueprint_interview', {
-    description: 'Start an adaptive Blueprint Architect interview when the user does not have a full blueprint yet. Scans the workspace first to pre-fill detectable tech stack/routes, then returns 2-4 crisp questions per round (default mode: deep) with recommended defaults and elicitation schema ready for the host LLM to ask the user.',
+    description: 'Scan repo context and start an adaptive Blueprint Architect interview (default: deep) returning 2-4 questions with recommended defaults.',
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
     inputSchema: z.object({
       initialIdea: z.string().min(5).max(8000),
@@ -47,7 +48,7 @@ export function registerPlanningTools(ctx: McpRegistrationContext): void {
   });
 
   registerCraftrigTool('answer_blueprint_questions', {
-    description: 'Submit user answers (or skipWithDefaults) for an active Blueprint Architect interview. Adapts follow-up questions dynamically, runs the Blueprint Linter for contradictions/unmeasurable criteria, and compiles blueprint.md + blueprint.json with REQ-ID traceability once complete.',
+    description: 'Submit interview answers or skipWithDefaults, lint contradictions, and compile blueprint.md + blueprint.json with REQ-IDs.',
     annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
     inputSchema: z.object({
       sessionId: z.string().uuid(),
@@ -67,7 +68,7 @@ export function registerPlanningTools(ctx: McpRegistrationContext): void {
   });
 
   registerCraftrigTool('ingest_blueprint', {
-    description: 'Ingest a full project blueprint (by blueprintId from Blueprint Architect, freeform Markdown, or structured JSON) and compile a token-efficient Multi-Phase Execution DAG covering ALL phases, routing only required skills (skipping unneeded skills) and returning the first autopilot_next wave.',
+    description: 'Compile a blueprint (by blueprintId or Markdown) into a Multi-Phase Execution DAG with lazy skill routing and return the first autopilot wave.',
     annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
     inputSchema: z.object({
       blueprintId: z.string().uuid().optional(),
@@ -76,7 +77,8 @@ export function registerPlanningTools(ctx: McpRegistrationContext): void {
       autonomyMode: z.enum(autonomyModes).optional(),
       maxRepairIterations: z.number().int().min(1).max(12).optional(),
       maxSubagentsPerWave: z.number().int().min(1).max(16).optional(),
-      tokenBudget: z.number().int().min(1000).max(500000).nullable().optional()
+      tokenBudget: z.number().int().min(1000).max(500000).nullable().optional(),
+      includeFullPlan: z.boolean().default(false)
     })
   }, async (input, toolCtx) => {
     try {
@@ -99,14 +101,34 @@ export function registerPlanningTools(ctx: McpRegistrationContext): void {
       await emitProgress(toolCtx, 2, 3, 'Preparing first autopilot wave...');
       const firstWave = await autopilot.next(created.plan.id);
       await emitProgress(toolCtx, 3, 3, `Ready: ${created.tasks.length} tasks across ${created.plan.phases?.length ?? 1} phases.`);
-      return result({ ...created, checklistPath, firstWave });
+
+      if (input.includeFullPlan) {
+        return result({ ...created, checklistPath, firstWave });
+      }
+      return result({
+        plan: created.plan,
+        blueprintId: created.blueprint.id,
+        tasksCount: created.tasks.length,
+        checkpointsCount: created.checkpoints.length,
+        tasksSummary: created.tasks.map(t => ({
+          id: t.id,
+          title: t.title,
+          phaseId: t.phaseId ?? null,
+          ownerRole: t.ownerRole,
+          primarySkill: t.primarySkill ?? null,
+          executionMode: t.executionMode ?? 'subagent',
+          status: t.status
+        })),
+        checklistPath,
+        firstWave
+      });
     } catch (error) {
       return errorResult(error);
     }
   });
 
   registerCraftrigTool('autopilot_next', {
-    description: 'Advance the Craftrig Blueprint Autopilot loop by one step. Auto-recovers expired leases, prioritizes zero-token deterministic checks before spawning QA subagents, returns compact disjoint parallel subagent wave manifests (with Tier-1 skill paths & packet URIs), spawns targeted 1-skill repair tasks on failure, and emits progress notifications.',
+    description: 'Advance the autopilot loop: recover expired leases, prioritize zero-token checks, return disjoint parallel subagent waves, or trigger targeted repair.',
     annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
     inputSchema: z.object({
       planId: z.string().uuid(),
@@ -129,7 +151,7 @@ export function registerPlanningTools(ctx: McpRegistrationContext): void {
   });
 
   registerCraftrigTool('autopilot_resume', {
-    description: 'Recover orphaned file locks and expired agent leases after a crash or session restart, then resume the exact active phase and wave via autopilot_next.',
+    description: 'Recover orphaned locks and expired leases after crash/restart, then resume the active autopilot wave.',
     annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
     inputSchema: z.object({ planId: z.string().uuid() })
   }, async ({ planId }, toolCtx) => {
@@ -148,15 +170,15 @@ export function registerPlanningTools(ctx: McpRegistrationContext): void {
   });
 
   registerCraftrigTool('archive_plan', {
-    description: 'Compress a completed plan snapshot into a Brotli archive (.craftrig/archive/<planId>.json.br), remove it from active state, run SQLite incremental vacuum, and enforce the evidence disk quota to keep RAM and disk usage minimal.',
+    description: 'Brotli-archive a completed plan to .craftrig/archive/, purge active state, vacuum SQLite, enforce evidence quota, and emit final audit + commit message.',
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: true },
     inputSchema: z.object({ planId: z.string().uuid(), force: z.boolean().default(false) })
   }, async ({ planId, force }) => {
     try {
-      const snapshot = await deps.taskService.getPlan(planId);
-      const evidence = await deps.taskService.getEvidenceForPlan(planId);
-      const traceability = await deps.taskService.getRequirementTraceability(planId);
-      const incomplete = snapshot.tasks.some(t => t.status === 'pending' || t.status === 'in_progress');
+      const { plan, tasks, checkpoints, evidence, blueprint } = await deps.taskService.getPlanChecklistBundle(planId);
+      const snapshot = { plan, tasks, checkpoints };
+      const traceability = computeRequirementTraceabilityFromSlice(tasks, blueprint);
+      const incomplete = tasks.some(t => t.status === 'pending' || t.status === 'in_progress');
       if (incomplete && !force) {
         return errorResult(new Error('ConflictError: Plan still has pending or in_progress tasks. Pass force=true to archive anyway.'));
       }
@@ -195,7 +217,7 @@ export function registerPlanningTools(ctx: McpRegistrationContext): void {
   });
 
   registerCraftrigTool('storage_maintenance', {
-    description: 'Inspect lean storage statistics (DB size, WAL size, entity counts), run SQLite incremental vacuum + WAL truncate, and enforce the workspace evidence disk quota (LRU eviction that protects active/PASS checkpoint evidence).',
+    description: 'Inspect DB/WAL stats, run SQLite incremental vacuum + WAL truncate, and enforce the LRU evidence quota.',
     annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
     inputSchema: z.object({
       enforceQuota: z.boolean().default(true),
@@ -219,7 +241,7 @@ export function registerPlanningTools(ctx: McpRegistrationContext): void {
   });
 
   registerCraftrigTool('create_execution_plan', {
-    description: 'Create a persistent task DAG for an engineering request. Returns parallel-ready workstreams, agent roles, Skill IDs, module references, and quality checkpoints. The host orchestrator must delegate ready tasks to native subagents.',
+    description: 'Create a persistent task DAG with parallel workstreams, roles, skills, modules, and quality checkpoints for host delegation.',
     annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
     inputSchema: z.object({
       title: z.string().min(1).max(160),
@@ -244,7 +266,7 @@ export function registerPlanningTools(ctx: McpRegistrationContext): void {
   });
 
   registerCraftrigTool('get_plan_insights', {
-    description: 'Get holistic plan intelligence: remaining critical path chain, active bottlenecks blocking downstream work, lock contention risk, and prioritized recommended orchestration actions.',
+    description: 'Compute critical path, downstream bottlenecks, lock contention risk, and prioritized next actions.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
     inputSchema: z.object({ planId: z.string().uuid() })
   }, async ({ planId }) => {
@@ -252,7 +274,7 @@ export function registerPlanningTools(ctx: McpRegistrationContext): void {
   });
 
   registerCraftrigTool('get_ready_tasks', {
-    description: 'Return all pending tasks whose dependencies are completed. Claim these in parallel using separate host subagents when file ownership and dependencies allow.',
+    description: 'Return pending tasks whose dependencies are complete, ordered by critical-path priority.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
     inputSchema: z.object({ planId: z.string().uuid() })
   }, async ({ planId }) => {

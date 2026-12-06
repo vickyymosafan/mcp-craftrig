@@ -1,16 +1,15 @@
-import type { RequirementTraceabilityEntry } from '../domain/blueprint.js';
+import type { ProjectBlueprint, RequirementTraceabilityEntry } from '../domain/blueprint.js';
 import type {
   EvidenceRecord,
   ExecutionPlan,
-  HarnessState,
+  FileLockRecord,
   PlanInsights,
   QualityCheckpoint,
   TaskNode
 } from '../domain/models.js';
 import { QUALITY_DIMENSIONS } from '../domain/models.js';
-import { NotFoundError, ValidationError } from '../domain/errors.js';
+import { ValidationError } from '../domain/errors.js';
 import { computeDownstreamMetrics } from '../domain/dag-validator.js';
-import { ensureFileLocks } from './file-lock-manager.js';
 
 export function buildInitialCheckpoints(plan: ExecutionPlan, timestamp: string): QualityCheckpoint[] {
   const checkpointSet = QUALITY_DIMENSIONS.filter(item => plan.checkpointIds.includes(item.id));
@@ -73,18 +72,13 @@ export function validateVisualOrA11yCheckpointEvidence(dimension: string, attach
   }
 }
 
-export function computeRequirementTraceabilityFromState(
-  state: HarnessState,
-  planId: string
+export function computeRequirementTraceabilityFromSlice(
+  tasks: readonly TaskNode[],
+  blueprint: ProjectBlueprint | null
 ): RequirementTraceabilityEntry[] {
-  const plan = state.plans[planId];
-  if (!plan) throw new NotFoundError('Plan', planId);
-  const blueprint = plan.blueprintId ? state.blueprints?.[plan.blueprintId] : undefined;
   if (!blueprint) return [];
-
-  const planTasks = plan.taskIds.map(id => state.tasks[id]).filter((t): t is TaskNode => Boolean(t));
   return blueprint.requirements.map(req => {
-    const linkedTasks = planTasks.filter(t => (t.requirementIds ?? []).includes(req.id));
+    const linkedTasks = tasks.filter(t => (t.requirementIds ?? []).includes(req.id));
     const completedTasks = linkedTasks.filter(t => t.status === 'completed');
     const evidenceIds = [...new Set(completedTasks.flatMap(t => t.evidenceIds))];
     return {
@@ -108,8 +102,12 @@ export function evaluateGateChecks(
   const evidenceById = new Map(evidence.map(item => [item.id, item]));
   const tasksById = new Map(tasks.map(task => [task.id, task]));
 
-  const pendingTasks = tasks.filter(task => task.status === 'pending' || task.status === 'in_progress').map(task => `Task: ${task.title}`);
-  const failedTasks = tasks.filter(task => task.status === 'blocked' || task.status === 'failed' || task.status === 'cancelled').map(task => `Task: ${task.title}`);
+  const pendingTasks = tasks
+    .filter(task => task.status === 'pending' || task.status === 'in_progress')
+    .map(task => `Task: ${task.title}`);
+  const failedTasks = tasks
+    .filter(task => task.status === 'blocked' || task.status === 'failed' || task.status === 'cancelled')
+    .map(task => `Task: ${task.title}`);
 
   const missing = [
     ...pendingTasks,
@@ -145,11 +143,12 @@ export function evaluateGateChecks(
   };
 }
 
-export function computePlanInsightsFromState(state: HarnessState, planId: string): PlanInsights {
-  const plan = state.plans[planId];
-  if (!plan) throw new NotFoundError('Plan', planId);
-
-  const tasks = plan.taskIds.map(id => state.tasks[id]).filter((task): task is TaskNode => Boolean(task));
+export function computePlanInsightsFromSlice(
+  plan: ExecutionPlan,
+  tasks: readonly TaskNode[],
+  planLocks: readonly FileLockRecord[]
+): PlanInsights {
+  const tasksById = new Map(tasks.map(t => [t.id, t]));
   const totalTasks = tasks.length;
   const completedTasks = tasks.filter(t => t.status === 'completed').length;
   const inProgressTasks = tasks.filter(t => t.status === 'in_progress').length;
@@ -161,9 +160,7 @@ export function computePlanInsightsFromState(state: HarnessState, planId: string
 
   const unfinishedMap = new Map<string, TaskNode>();
   for (const task of tasks) {
-    if (task.status !== 'completed') {
-      unfinishedMap.set(task.id, task);
-    }
+    if (task.status !== 'completed') unfinishedMap.set(task.id, task);
   }
 
   let criticalPath: PlanInsights['criticalPath'] = { taskIds: [], taskTitles: [], length: 0 };
@@ -178,9 +175,7 @@ export function computePlanInsightsFromState(state: HarnessState, planId: string
       let bestChildPath: string[] = [];
       for (const depId of unfinishedDependents) {
         const childPath = getLongestPath(depId);
-        if (childPath.length > bestChildPath.length) {
-          bestChildPath = childPath;
-        }
+        if (childPath.length > bestChildPath.length) bestChildPath = childPath;
       }
 
       const fullPath = [id, ...bestChildPath];
@@ -191,14 +186,12 @@ export function computePlanInsightsFromState(state: HarnessState, planId: string
     let bestPath: string[] = [];
     for (const id of unfinishedMap.keys()) {
       const candidate = getLongestPath(id);
-      if (candidate.length > bestPath.length) {
-        bestPath = candidate;
-      }
+      if (candidate.length > bestPath.length) bestPath = candidate;
     }
 
     criticalPath = {
       taskIds: bestPath,
-      taskTitles: bestPath.map(id => state.tasks[id]?.title ?? id),
+      taskTitles: bestPath.map(id => tasksById.get(id)?.title ?? id),
       length: bestPath.length
     };
   }
@@ -216,8 +209,7 @@ export function computePlanInsightsFromState(state: HarnessState, planId: string
       ownedPaths: t.ownedPaths
     }));
 
-  const fileLocks = ensureFileLocks(state);
-  const activeLocksCount = Object.values(fileLocks).filter(l => l.planId === planId).length;
+  const activeLocksCount = planLocks.length;
   const lockContentionRisk: 'low' | 'moderate' | 'high' =
     failedOrBlockedTasks > 1 && activeLocksCount > 0
       ? 'high'
@@ -244,7 +236,7 @@ export function computePlanInsightsFromState(state: HarnessState, planId: string
   }
 
   const readyTasks = tasks.filter(task =>
-    task.status === 'pending' && task.dependsOn.every(depId => state.tasks[depId]?.status === 'completed')
+    task.status === 'pending' && task.dependsOn.every(depId => tasksById.get(depId)?.status === 'completed')
   );
   if (readyTasks.length > 0) {
     const sortedReady = [...readyTasks].sort(
@@ -267,7 +259,7 @@ export function computePlanInsightsFromState(state: HarnessState, planId: string
   }
 
   return {
-    planId,
+    planId: plan.id,
     totalTasks,
     completedTasks,
     inProgressTasks,

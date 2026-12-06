@@ -1,8 +1,38 @@
 import path from 'node:path';
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { ResourceTemplate } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
 import { autonomyModes, interviewModes, type McpRegistrationContext } from './mcp-context.js';
+
+interface CachedStaticText {
+  mtimeMs: number;
+  size: number;
+  text: string;
+}
+
+const staticTextCache = new Map<string, CachedStaticText>();
+
+async function readStaticTextCached(filePath: string, fallback?: string): Promise<string> {
+  const key = path.resolve(filePath).toLowerCase();
+  try {
+    const info = await stat(filePath);
+    const cached = staticTextCache.get(key);
+    if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+      return cached.text;
+    }
+    const text = await readFile(filePath, 'utf8');
+    if (staticTextCache.size >= 64) {
+      const oldest = staticTextCache.keys().next().value;
+      if (oldest !== undefined) staticTextCache.delete(oldest);
+    }
+    staticTextCache.set(key, { mtimeMs: info.mtimeMs, size: info.size, text });
+    return text;
+  } catch (error) {
+    staticTextCache.delete(key);
+    if (fallback !== undefined) return fallback;
+    throw error;
+  }
+}
 
 export function registerResourcesAndPrompts(ctx: McpRegistrationContext): void {
   const { server, deps, autopilot } = ctx;
@@ -36,7 +66,7 @@ export function registerResourcesAndPrompts(ctx: McpRegistrationContext): void {
     mimeType: 'text/markdown'
   }, async uri => {
     const file = path.join(deps.harnessRoot, 'docs', 'ARCHITECTURE.md');
-    const text = await readFile(file, 'utf8').catch(() => '# Architecture\nArchitecture document is not available in the configured workspace.');
+    const text = await readStaticTextCached(file, '# Architecture\nArchitecture document is not available in the configured workspace.');
     return { contents: [{ uri: uri.href, mimeType: 'text/markdown', text }] };
   });
 
@@ -45,7 +75,7 @@ export function registerResourcesAndPrompts(ctx: McpRegistrationContext): void {
     description: 'Clean Architecture, Clean Code, agent delegation, evidence, UI engineering and security rules.',
     mimeType: 'text/markdown'
   }, async uri => {
-    const text = await readFile(path.join(deps.harnessRoot, 'docs', 'PRINCIPAL_DEVELOPMENT.md'), 'utf8');
+    const text = await readStaticTextCached(path.join(deps.harnessRoot, 'docs', 'PRINCIPAL_DEVELOPMENT.md'));
     return { contents: [{ uri: uri.href, mimeType: 'text/markdown', text }] };
   });
 
@@ -54,7 +84,7 @@ export function registerResourcesAndPrompts(ctx: McpRegistrationContext): void {
     description: 'Read-only catalog of all engineering, security, design, verification and learning capabilities.',
     mimeType: 'application/json'
   }, async uri => {
-    const text = await readFile(path.join(deps.harnessRoot, 'catalogs', 'modules.json'), 'utf8');
+    const text = await readStaticTextCached(path.join(deps.harnessRoot, 'catalogs', 'modules.json'));
     return { contents: [{ uri: uri.href, mimeType: 'application/json', text }] };
   });
 
@@ -63,7 +93,7 @@ export function registerResourcesAndPrompts(ctx: McpRegistrationContext): void {
     description: 'Reference source provenance and verification statuses for the seven design categories.',
     mimeType: 'application/json'
   }, async uri => {
-    const text = await readFile(path.join(deps.harnessRoot, 'catalogs', 'references.json'), 'utf8');
+    const text = await readStaticTextCached(path.join(deps.harnessRoot, 'catalogs', 'references.json'));
     return { contents: [{ uri: uri.href, mimeType: 'application/json', text }] };
   });
 
@@ -72,7 +102,7 @@ export function registerResourcesAndPrompts(ctx: McpRegistrationContext): void {
     description: 'User-selectable design choices (theme mode, color, fonts, layout, typography, motion, accessibility). Present to the user before building UI.',
     mimeType: 'application/json'
   }, async uri => {
-    const text = await readFile(path.join(deps.harnessRoot, 'catalogs', 'design-options.json'), 'utf8');
+    const text = await readStaticTextCached(path.join(deps.harnessRoot, 'catalogs', 'design-options.json'));
     return { contents: [{ uri: uri.href, mimeType: 'application/json', text }] };
   });
 
@@ -90,7 +120,7 @@ export function registerResourcesAndPrompts(ctx: McpRegistrationContext): void {
     description: 'Specialist agent roles and responsibilities for host-native delegation.',
     mimeType: 'application/json'
   }, async uri => {
-    const text = await readFile(path.join(deps.harnessRoot, 'catalogs', 'agent-roles.json'), 'utf8');
+    const text = await readStaticTextCached(path.join(deps.harnessRoot, 'catalogs', 'agent-roles.json'));
     return { contents: [{ uri: uri.href, mimeType: 'application/json', text }] };
   });
 

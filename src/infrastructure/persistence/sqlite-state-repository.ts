@@ -2,8 +2,18 @@ import type { DatabaseSync as DatabaseSyncInstance, StatementSync } from 'node:s
 import { existsSync } from 'node:fs';
 import { mkdir, stat } from 'node:fs/promises';
 import path from 'node:path';
-import { EMPTY_STATE, type HarnessState } from '../../domain/models.js';
-import type { StateRepository, StorageStats } from '../../domain/ports.js';
+import type { ProjectBlueprint } from '../../domain/blueprint.js';
+import { ConflictError, NotFoundError, ValidationError } from '../../domain/errors.js';
+import {
+  EMPTY_STATE,
+  type EvidenceRecord,
+  type ExecutionPlan,
+  type FileLockRecord,
+  type HarnessState,
+  type QualityCheckpoint,
+  type TaskNode
+} from '../../domain/models.js';
+import type { PlanStateSlice, StateRepository, StorageStats } from '../../domain/ports.js';
 import { AsyncMutex } from './async-mutex.js';
 
 type DatabaseSyncCtor = new (location: string) => DatabaseSyncInstance;
@@ -75,11 +85,24 @@ const ENTITY_TABLES: readonly EntityTableConfig[] = [
   }
 ] as const;
 
+const TABLE_BY_NAME = new Map<string, EntityTableConfig>(ENTITY_TABLES.map(cfg => [cfg.table, cfg]));
+
 interface PreparedTableStatements {
   selectAll: StatementSync;
   deleteByKey: StatementSync;
   upsert: StatementSync;
   count: StatementSync;
+}
+
+interface PreparedTargetedStatements {
+  selectPlanById: StatementSync;
+  selectTaskById: StatementSync;
+  selectTasksByPlan: StatementSync;
+  selectCheckpointsByPlan: StatementSync;
+  selectEvidenceByPlan: StatementSync;
+  selectFileLocksByPlan: StatementSync;
+  selectFileLocksByTask: StatementSync;
+  selectBlueprintById: StatementSync;
 }
 
 export interface SqliteStateRepositoryOptions {
@@ -91,6 +114,7 @@ export class SqliteStateRepository implements StateRepository {
   private readonly idleCloseMs: number;
   private db: DatabaseSyncInstance | null = null;
   private statements: Map<string, PreparedTableStatements> | null = null;
+  private targeted: PreparedTargetedStatements | null = null;
   private idleTimer: NodeJS.Timeout | null = null;
 
   constructor(private readonly dbPath: string, options: SqliteStateRepositoryOptions = {}) {
@@ -115,22 +139,41 @@ export class SqliteStateRepository implements StateRepository {
     }
   }
 
-  private prepareStatements(db: DatabaseSyncInstance): Map<string, PreparedTableStatements> {
-    const map = new Map<string, PreparedTableStatements>();
+  private prepareStatements(db: DatabaseSyncInstance): {
+    tables: Map<string, PreparedTableStatements>;
+    targeted: PreparedTargetedStatements;
+  } {
+    const tables = new Map<string, PreparedTableStatements>();
     for (const cfg of ENTITY_TABLES) {
-      map.set(cfg.table, {
+      tables.set(cfg.table, {
         selectAll: db.prepare(`SELECT ${cfg.keyColumn} AS k, data FROM ${cfg.table}`),
         deleteByKey: db.prepare(`DELETE FROM ${cfg.table} WHERE ${cfg.keyColumn} = ?`),
         upsert: db.prepare(cfg.upsertSql),
         count: db.prepare(`SELECT COUNT(*) AS cnt FROM ${cfg.table}`)
       });
     }
-    return map;
+    const targeted: PreparedTargetedStatements = {
+      selectPlanById: db.prepare('SELECT data FROM plans WHERE id = ?'),
+      selectTaskById: db.prepare('SELECT data FROM tasks WHERE id = ?'),
+      selectTasksByPlan: db.prepare('SELECT id AS k, data FROM tasks WHERE plan_id = ?'),
+      selectCheckpointsByPlan: db.prepare('SELECT id AS k, data FROM checkpoints WHERE plan_id = ?'),
+      selectEvidenceByPlan: db.prepare('SELECT data FROM evidence WHERE plan_id = ?'),
+      selectFileLocksByPlan: db.prepare('SELECT data FROM file_locks WHERE plan_id = ?'),
+      selectFileLocksByTask: db.prepare('SELECT path AS k, data FROM file_locks WHERE task_id = ?'),
+      selectBlueprintById: db.prepare('SELECT data FROM blueprints WHERE id = ?')
+    };
+    return { tables, targeted };
   }
 
-  private async getDb(): Promise<{ db: DatabaseSyncInstance; statements: Map<string, PreparedTableStatements> }> {
+  private async getDb(): Promise<{
+    db: DatabaseSyncInstance;
+    statements: Map<string, PreparedTableStatements>;
+    targeted: PreparedTargetedStatements;
+  }> {
     this.clearIdleTimer();
-    if (this.db && this.statements) return { db: this.db, statements: this.statements };
+    if (this.db && this.statements && this.targeted) {
+      return { db: this.db, statements: this.statements, targeted: this.targeted };
+    }
     const DatabaseSync = loadSqliteDatabaseSync();
     if (!DatabaseSync) {
       throw new Error('node:sqlite DatabaseSync is unavailable in this Node.js runtime.');
@@ -150,6 +193,9 @@ export class SqliteStateRepository implements StateRepository {
     db.exec('PRAGMA temp_store = MEMORY;');
     db.exec('PRAGMA journal_size_limit = 1048576;');
     db.exec('PRAGMA wal_autocheckpoint = 200;');
+    if (this.dbPath !== ':memory:') {
+      db.exec('PRAGMA mmap_size = 8388608;');
+    }
 
     db.exec(`
       CREATE TABLE IF NOT EXISTS meta (
@@ -191,6 +237,8 @@ export class SqliteStateRepository implements StateRepository {
         task_id TEXT NOT NULL,
         data TEXT NOT NULL
       ) STRICT;
+      CREATE INDEX IF NOT EXISTS idx_file_locks_plan ON file_locks(plan_id);
+      CREATE INDEX IF NOT EXISTS idx_file_locks_task ON file_locks(task_id);
       CREATE TABLE IF NOT EXISTS server_processes (
         id TEXT PRIMARY KEY,
         status TEXT NOT NULL,
@@ -209,11 +257,12 @@ export class SqliteStateRepository implements StateRepository {
       ) STRICT;
     `);
 
-    const statements = this.prepareStatements(db);
-    this.migrateLegacyBlobIfPresent(db, statements);
+    const prepared = this.prepareStatements(db);
+    this.migrateLegacyBlobIfPresent(db, prepared.tables);
     this.db = db;
-    this.statements = statements;
-    return { db, statements };
+    this.statements = prepared.tables;
+    this.targeted = prepared.targeted;
+    return { db, statements: prepared.tables, targeted: prepared.targeted };
   }
 
   private migrateLegacyBlobIfPresent(
@@ -285,7 +334,6 @@ export class SqliteStateRepository implements StateRepository {
           }
           target[row.k] = parsed;
           if (snap) {
-            // Reuse SQLite's raw JSON string directly to avoid double JSON.stringify on every transact()
             snap.set(row.k, mutated ? '' : row.data);
           }
         } catch {
@@ -374,6 +422,195 @@ export class SqliteStateRepository implements StateRepository {
         }
       }
     }
+  }
+
+  async readPlanSlice(planId: string): Promise<PlanStateSlice> {
+    return this.mutex.run(async () => {
+      const { targeted } = await this.getDb();
+      try {
+        const planRow = targeted.selectPlanById.get(planId) as { data: string } | undefined;
+        if (!planRow) {
+          return { plan: null, tasks: [], checkpoints: [], evidence: [], fileLocks: [], blueprint: null };
+        }
+        const plan = JSON.parse(planRow.data) as ExecutionPlan;
+
+        const taskRows = targeted.selectTasksByPlan.all(planId) as Array<{ k: string; data: string }>;
+        const taskById = new Map<string, TaskNode>();
+        for (const row of taskRows) {
+          try {
+            const parsed = JSON.parse(row.data) as TaskNode;
+            if (!Array.isArray(parsed.ownedPaths)) parsed.ownedPaths = [];
+            taskById.set(row.k, parsed);
+          } catch {
+            // Skip corrupted row
+          }
+        }
+        const tasks = plan.taskIds.map(id => taskById.get(id)).filter((t): t is TaskNode => Boolean(t));
+
+        const cpRows = targeted.selectCheckpointsByPlan.all(planId) as Array<{ k: string; data: string }>;
+        const cpById = new Map<string, QualityCheckpoint>();
+        for (const row of cpRows) {
+          try {
+            cpById.set(row.k, JSON.parse(row.data) as QualityCheckpoint);
+          } catch {
+            // Skip corrupted row
+          }
+        }
+        const checkpoints = plan.checkpointIds
+          .map(dim => cpById.get(`${plan.id}:${dim}`))
+          .filter((c): c is QualityCheckpoint => Boolean(c));
+
+        const evidenceRows = targeted.selectEvidenceByPlan.all(planId) as Array<{ data: string }>;
+        const evidence: EvidenceRecord[] = [];
+        for (const row of evidenceRows) {
+          try {
+            evidence.push(JSON.parse(row.data) as EvidenceRecord);
+          } catch {
+            // Skip corrupted row
+          }
+        }
+        evidence.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+
+        const lockRows = targeted.selectFileLocksByPlan.all(planId) as Array<{ data: string }>;
+        const fileLocks: FileLockRecord[] = [];
+        for (const row of lockRows) {
+          try {
+            fileLocks.push(JSON.parse(row.data) as FileLockRecord);
+          } catch {
+            // Skip corrupted row
+          }
+        }
+        fileLocks.sort((a, b) => a.path.localeCompare(b.path));
+
+        let blueprint: ProjectBlueprint | null = null;
+        if (plan.blueprintId) {
+          const bpRow = targeted.selectBlueprintById.get(plan.blueprintId) as { data: string } | undefined;
+          if (bpRow) {
+            try {
+              blueprint = JSON.parse(bpRow.data) as ProjectBlueprint;
+            } catch {
+              blueprint = null;
+            }
+          }
+        }
+
+        return { plan, tasks, checkpoints, evidence, fileLocks, blueprint };
+      } finally {
+        this.scheduleIdleClose();
+      }
+    });
+  }
+
+  async updateTaskLeaseDirect(
+    taskId: string,
+    agentId: string,
+    timestamp: string,
+    leaseExpiresAt: string,
+    extendMs: number
+  ): Promise<TaskNode> {
+    return this.mutex.run(async () => {
+      const { db, statements, targeted } = await this.getDb();
+      db.exec('BEGIN IMMEDIATE;');
+      try {
+        const taskRow = targeted.selectTaskById.get(taskId) as { data: string } | undefined;
+        if (!taskRow) throw new NotFoundError('Task', taskId);
+        const task = JSON.parse(taskRow.data) as TaskNode;
+        if (!Array.isArray(task.ownedPaths)) task.ownedPaths = [];
+        if (task.status !== 'in_progress') {
+          throw new ConflictError(`Task must be in_progress to heartbeat. Current: ${task.status}`);
+        }
+        if (task.claimedBy !== agentId) {
+          throw new ConflictError(`Task is claimed by "${task.claimedBy ?? 'unassigned'}", not "${agentId}".`);
+        }
+
+        const updated: TaskNode = { ...task, updatedAt: timestamp, leaseExpiresAt, leaseTimeoutMs: extendMs };
+        this.upsertEntity(
+          statements.get('tasks')!.upsert,
+          TABLE_BY_NAME.get('tasks')!,
+          taskId,
+          updated as unknown as Record<string, unknown>,
+          JSON.stringify(updated)
+        );
+
+        const lockRows = targeted.selectFileLocksByTask.all(taskId) as Array<{ k: string; data: string }>;
+        const lockStmt = statements.get('file_locks')!.upsert;
+        const lockCfg = TABLE_BY_NAME.get('file_locks')!;
+        for (const row of lockRows) {
+          const lock = JSON.parse(row.data) as FileLockRecord;
+          const nextLock: FileLockRecord = { ...lock, expiresAt: leaseExpiresAt };
+          this.upsertEntity(
+            lockStmt,
+            lockCfg,
+            row.k,
+            nextLock as unknown as Record<string, unknown>,
+            JSON.stringify(nextLock)
+          );
+        }
+
+        const planRow = targeted.selectPlanById.get(task.planId) as { data: string } | undefined;
+        if (planRow) {
+          const plan = JSON.parse(planRow.data) as ExecutionPlan;
+          const nextPlan: ExecutionPlan = { ...plan, updatedAt: timestamp };
+          this.upsertEntity(
+            statements.get('plans')!.upsert,
+            TABLE_BY_NAME.get('plans')!,
+            task.planId,
+            nextPlan as unknown as Record<string, unknown>,
+            JSON.stringify(nextPlan)
+          );
+        }
+
+        db.exec('COMMIT;');
+        return updated;
+      } catch (error) {
+        try { db.exec('ROLLBACK;'); } catch { /* ignore */ }
+        throw error;
+      } finally {
+        this.scheduleIdleClose();
+      }
+    });
+  }
+
+  async insertEvidenceDirect(
+    input: Omit<EvidenceRecord, 'id' | 'createdAt'>,
+    id: string,
+    createdAt: string
+  ): Promise<EvidenceRecord> {
+    return this.mutex.run(async () => {
+      const { db, statements, targeted } = await this.getDb();
+      db.exec('BEGIN IMMEDIATE;');
+      try {
+        let planId = input.planId;
+        if (planId) {
+          const planRow = targeted.selectPlanById.get(planId) as { data: string } | undefined;
+          if (!planRow) throw new NotFoundError('Plan', planId);
+        }
+        if (input.taskId) {
+          const taskRow = targeted.selectTaskById.get(input.taskId) as { data: string } | undefined;
+          if (!taskRow) throw new NotFoundError('Task', input.taskId);
+          const task = JSON.parse(taskRow.data) as TaskNode;
+          if (planId && planId !== task.planId) {
+            throw new ValidationError('Evidence planId does not match the task plan.');
+          }
+          planId = task.planId;
+        }
+        const record: EvidenceRecord = { ...input, planId, id, createdAt };
+        this.upsertEntity(
+          statements.get('evidence')!.upsert,
+          TABLE_BY_NAME.get('evidence')!,
+          record.id,
+          record as unknown as Record<string, unknown>,
+          JSON.stringify(record)
+        );
+        db.exec('COMMIT;');
+        return record;
+      } catch (error) {
+        try { db.exec('ROLLBACK;'); } catch { /* ignore */ }
+        throw error;
+      } finally {
+        this.scheduleIdleClose();
+      }
+    });
   }
 
   async read(): Promise<HarnessState> {
@@ -472,6 +709,7 @@ export class SqliteStateRepository implements StateRepository {
     } finally {
       this.db = null;
       this.statements = null;
+      this.targeted = null;
     }
   }
 

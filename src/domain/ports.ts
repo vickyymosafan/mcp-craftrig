@@ -1,5 +1,22 @@
 import type { DetectedRepoContext, ProjectBlueprint } from './blueprint.js';
-import type { FileFingerprint, HarnessState } from './models.js';
+import type {
+  EvidenceRecord,
+  ExecutionPlan,
+  FileFingerprint,
+  FileLockRecord,
+  HarnessState,
+  QualityCheckpoint,
+  TaskNode
+} from './models.js';
+
+export interface PlanStateSlice {
+  plan: ExecutionPlan | null;
+  tasks: TaskNode[];
+  checkpoints: QualityCheckpoint[];
+  evidence: EvidenceRecord[];
+  fileLocks: FileLockRecord[];
+  blueprint: ProjectBlueprint | null;
+}
 
 export interface StorageStats {
   backend: 'json' | 'sqlite';
@@ -20,6 +37,19 @@ export interface StorageStats {
 export interface StateRepository {
   read(): Promise<HarnessState>;
   transact<T>(operation: (state: HarnessState) => T | Promise<T>): Promise<T>;
+  readPlanSlice?(planId: string): Promise<PlanStateSlice>;
+  updateTaskLeaseDirect?(
+    taskId: string,
+    agentId: string,
+    timestamp: string,
+    leaseExpiresAt: string,
+    extendMs: number
+  ): Promise<TaskNode>;
+  insertEvidenceDirect?(
+    input: Omit<EvidenceRecord, 'id' | 'createdAt'>,
+    id: string,
+    createdAt: string
+  ): Promise<EvidenceRecord>;
   close?(): void;
   vacuumIncremental?(pages?: number): Promise<void>;
   getStorageStats?(): Promise<StorageStats>;

@@ -8,7 +8,7 @@
 [![TypeScript](https://img.shields.io/badge/TypeScript-Strict-blue.svg)](tsconfig.json)
 [![MCP Protocol](https://img.shields.io/badge/MCP-SDK%20v2%20%7C%2039%20Tools-purple.svg)](https://modelcontextprotocol.io)
 [![Agent Skills](https://img.shields.io/badge/Skills-21%20Portable-indigo.svg)](.agent/skills/)
-[![Test Suite](https://img.shields.io/badge/Tests-98%2F98%20PASS-success.svg)](tests/)
+[![Test Suite](https://img.shields.io/badge/Tests-105%2F105%20PASS-success.svg)](tests/)
 
 **Craftrig** is an open-source Model Context Protocol (MCP) server engineered to orchestrate multi-agent coding workflows with **Clean Architecture**, **Blueprint Architect interviews**, **token-efficient multi-phase DAG autopilot**, **case-insensitive file ownership locks with SHA-256 drift detection**, **automated localhost Playwright QA**, **mandatory final file-sync audits**, and **Conventional Commits 1.0.0 generation (without pushing)**.
 

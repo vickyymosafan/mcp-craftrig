@@ -110,16 +110,26 @@ async function navigateAndSettle(
   return { response, finalUrl: finalUrl.href };
 }
 
-function attachPageListeners(
-  page: import('playwright').Page,
-  options: { trackNetwork?: boolean; trackShaders?: boolean } = {}
-): {
+interface PageListenerBucket {
   consoleErrors: string[];
   shaderWarnings: string[];
   pageErrors: string[];
   failedRequests: string[];
   httpErrors: Array<{ status: number; url: string }>;
-} {
+  reset: () => void;
+  snapshot: () => {
+    consoleErrors: string[];
+    shaderWarnings: string[];
+    pageErrors: string[];
+    failedRequests: string[];
+    httpErrors: Array<{ status: number; url: string }>;
+  };
+}
+
+function attachPageListeners(
+  page: import('playwright').Page,
+  options: { trackNetwork?: boolean; trackShaders?: boolean } = {}
+): PageListenerBucket {
   const consoleErrors: string[] = [];
   const shaderWarnings: string[] = [];
   const pageErrors: string[] = [];
@@ -148,7 +158,29 @@ function attachPageListeners(
     });
   }
 
-  return { consoleErrors, shaderWarnings, pageErrors, failedRequests, httpErrors };
+  return {
+    consoleErrors,
+    shaderWarnings,
+    pageErrors,
+    failedRequests,
+    httpErrors,
+    reset() {
+      consoleErrors.length = 0;
+      shaderWarnings.length = 0;
+      pageErrors.length = 0;
+      failedRequests.length = 0;
+      httpErrors.length = 0;
+    },
+    snapshot() {
+      return {
+        consoleErrors: [...consoleErrors],
+        shaderWarnings: [...shaderWarnings],
+        pageErrors: [...pageErrors],
+        failedRequests: [...failedRequests],
+        httpErrors: [...httpErrors]
+      };
+    }
+  };
 }
 
 const DEFAULT_VISUAL_A11Y_VIEWPORTS: ViewportProfile[] = [
@@ -156,7 +188,7 @@ const DEFAULT_VISUAL_A11Y_VIEWPORTS: ViewportProfile[] = [
   { name: 'mobile-390', width: 390, height: 844, isMobile: true, hasTouch: true, deviceScaleFactor: 2 }
 ];
 
-const DEFAULT_VIEWPORTS = [
+const DEFAULT_VIEWPORTS: ViewportProfile[] = [
   { name: 'small-mobile-320', width: 320, height: 740, isMobile: true, hasTouch: true, deviceScaleFactor: 2 },
   { name: 'mobile-360', width: 360, height: 800, isMobile: true, hasTouch: true, deviceScaleFactor: 2 },
   { name: 'mobile-375', width: 375, height: 812, isMobile: true, hasTouch: true, deviceScaleFactor: 2 },
@@ -372,219 +404,263 @@ export class PlaywrightInspector implements BrowserInspectorPort {
     const { chromium } = await import('playwright');
 
     return sharedPool.runWithBrowser(chromium, async browser => {
-      const tasks: Array<{ route: string; targetUrl: URL; viewport: (typeof profiles)[number] }> = [];
-      for (const routeValue of routes) {
+      const validatedRoutes = routes.map(routeValue => {
         const route = safeRoute(routeValue);
         const targetUrl = new URL(route, base);
         if (targetUrl.origin !== base.origin) throw new Error('Route escaped the configured localhost origin.');
+        return { route, targetUrl };
+      });
+
+      // Group viewports by identical device emulation signature (isMobile, hasTouch, deviceScaleFactor).
+      // For the 13 default profiles, this cuts cold BrowserContext creation from 13 -> 3 per route
+      // while preserving exact mobile/touch/DPR emulation and leveraging warm HTTP cache.
+      interface ResponsiveCaseTask {
+        orderIndex: number;
+        route: string;
+        targetUrl: URL;
+        viewport: ViewportProfile;
+      }
+      const groupBuckets = new Map<string, { sample: ViewportProfile; cases: ResponsiveCaseTask[] }>();
+      let orderIndex = 0;
+      for (const { route, targetUrl } of validatedRoutes) {
         for (const viewport of profiles) {
-          tasks.push({ route, targetUrl, viewport });
+          const deviceKey = `${route}::${viewport.isMobile ? 1 : 0}:${viewport.hasTouch ? 1 : 0}:${viewport.deviceScaleFactor}`;
+          let bucket = groupBuckets.get(deviceKey);
+          if (!bucket) {
+            bucket = { sample: viewport, cases: [] };
+            groupBuckets.set(deviceKey, bucket);
+          }
+          bucket.cases.push({ orderIndex: orderIndex++, route, targetUrl, viewport });
         }
       }
 
-      const results: ResponsiveViewportResult[] = await mapConcurrent(tasks, 3, async ({ route, targetUrl, viewport }) => {
+      const orderedResults = new Array<ResponsiveViewportResult>(orderIndex);
+      const captureMode = input.captureScreenshots ?? 'failures-only';
+
+      await mapConcurrent([...groupBuckets.values()], 3, async group => {
         const context = await browser.newContext({
-          viewport: { width: viewport.width, height: viewport.height },
-          screen: { width: viewport.width, height: viewport.height },
-          isMobile: viewport.isMobile,
-          hasTouch: viewport.hasTouch,
-          deviceScaleFactor: viewport.deviceScaleFactor,
+          viewport: { width: group.sample.width, height: group.sample.height },
+          screen: { width: group.sample.width, height: group.sample.height },
+          isMobile: group.sample.isMobile,
+          hasTouch: group.sample.hasTouch,
+          deviceScaleFactor: group.sample.deviceScaleFactor,
           serviceWorkers: 'block',
           bypassCSP: true
         });
         await context.tracing.start({ screenshots: true, snapshots: false });
         await installLoopbackGuard(context, base.origin);
         await installWebGLTracker(context);
-        const page = await context.newPage();
-        const { consoleErrors, shaderWarnings, pageErrors, failedRequests, httpErrors } = attachPageListeners(page, {
-          trackNetwork: true,
-          trackShaders: true
-        });
 
-        const caseDirectory = path.join(evidenceDirectory, runId, slug(route), viewport.name);
-        const captureMode = input.captureScreenshots ?? 'failures-only';
-        let screenshotPath: string | null = null;
-        let screenshotBytes = 0;
-        let finalUrl = targetUrl.href;
-        let metrics = {
-          documentWidth: viewport.width,
-          viewportWidth: viewport.width,
-          horizontalOverflow: 0,
-          overflowElements: [] as Array<{ selector: string; scrollWidth: number; clientWidth: number }>,
-          outOfBoundsElements: [] as Array<{ selector: string; left: number; right: number; width: number }>,
-          brokenImages: [] as string[],
-          bodyOverflowXHidden: false,
-          backdropFilterCount: 0
-        };
-        const issues: string[] = [];
-        let cdpMetrics: ResponsiveViewportResult['cdpMetrics'] = null;
-        let tracePath: string | null = null;
+        let page = await context.newPage();
+        let listeners = attachPageListeners(page, { trackNetwork: true, trackShaders: true });
 
         try {
-          const nav = await navigateAndSettle(page, targetUrl.href, base.origin, input.timeoutMs);
-          finalUrl = nav.finalUrl;
-          if (nav.response && nav.response.status() >= 400) issues.push(`Route returned HTTP ${nav.response.status()}.`);
-          cdpMetrics = await collectCdpMetrics(context, page);
+          for (const item of group.cases) {
+            const { route, targetUrl, viewport } = item;
+            if (page.isClosed()) {
+              page = await context.newPage();
+              listeners = attachPageListeners(page, { trackNetwork: true, trackShaders: true });
+            }
+            listeners.reset();
+            await context.tracing.startChunk();
 
-          metrics = await page.evaluate((allowedSelectors: string[]) => {
-            const doc = document.documentElement;
-            const viewportWidth = window.innerWidth;
-            const documentWidth = Math.max(doc.scrollWidth, document.body?.scrollWidth ?? 0);
-            const isAllowed = (element: Element) =>
-              allowedSelectors.some(selector => {
-                try {
-                  return element.matches(selector) || Boolean(element.closest(selector));
-                } catch {
-                  return false;
-                }
-              });
-            const describe = (el: Element) =>
-              el.tagName.toLowerCase() +
-              (el.id ? `#${el.id}` : '') +
-              (el.classList.length ? `.${Array.from(el.classList).slice(0, 2).join('.')}` : '');
-            const hasBackdropFilter = (s: CSSStyleDeclaration) => {
-              const bf = s.backdropFilter || (s as unknown as Record<string, string>).webkitBackdropFilter;
-              return Boolean(bf && bf !== 'none');
+            const caseDirectory = path.join(evidenceDirectory, runId, slug(route), viewport.name);
+            let screenshotPath: string | null = null;
+            let screenshotBytes = 0;
+            let finalUrl = targetUrl.href;
+            let metrics = {
+              documentWidth: viewport.width,
+              viewportWidth: viewport.width,
+              horizontalOverflow: 0,
+              overflowElements: [] as Array<{ selector: string; scrollWidth: number; clientWidth: number }>,
+              outOfBoundsElements: [] as Array<{ selector: string; left: number; right: number; width: number }>,
+              brokenImages: [] as string[],
+              bodyOverflowXHidden: false,
+              backdropFilterCount: 0
             };
+            const issues: string[] = [];
+            let cdpMetrics: ResponsiveViewportResult['cdpMetrics'] = null;
+            let tracePath: string | null = null;
 
-            const overflowElements: Array<{ selector: string; scrollWidth: number; clientWidth: number }> = [];
-            const outOfBoundsElements: Array<{ selector: string; left: number; right: number; width: number }> = [];
-            const brokenImages: string[] = [];
+            try {
+              await page.setViewportSize({ width: viewport.width, height: viewport.height });
+              const nav = await navigateAndSettle(page, targetUrl.href, base.origin, input.timeoutMs);
+              finalUrl = nav.finalUrl;
+              if (nav.response && nav.response.status() >= 400) issues.push(`Route returned HTTP ${nav.response.status()}.`);
+              cdpMetrics = await collectCdpMetrics(context, page);
 
-            const bodyStyle = document.body ? getComputedStyle(document.body) : null;
-            const docStyle = getComputedStyle(doc);
-            const bodyOverflowXHidden = bodyStyle?.overflowX === 'hidden' || docStyle.overflowX === 'hidden';
-            let backdropFilterCount =
-              (hasBackdropFilter(docStyle) ? 1 : 0) + (bodyStyle && hasBackdropFilter(bodyStyle) ? 1 : 0);
-
-            for (const element of Array.from(document.querySelectorAll<HTMLElement>('body *'))) {
-              const style = getComputedStyle(element);
-              if (hasBackdropFilter(style)) backdropFilterCount++;
-
-              if (element.tagName === 'IMG') {
-                const img = element as HTMLImageElement;
-                if (img.complete && img.naturalWidth === 0 && brokenImages.length < 10) {
-                  brokenImages.push(img.currentSrc || img.src || img.getAttribute('src') || 'unknown');
-                }
-              }
-
-              if (isAllowed(element)) continue;
-              if (
-                style.display === 'none' ||
-                style.visibility === 'hidden' ||
-                Number(style.opacity) === 0 ||
-                element.closest('[aria-hidden="true"], [inert]')
-              ) {
-                continue;
-              }
-              const rect = element.getBoundingClientRect();
-              if (rect.width <= 0 || rect.height <= 0) continue;
-              if (element.scrollWidth > element.clientWidth + 3 && ['auto', 'scroll'].includes(style.overflowX)) {
-                if (overflowElements.length < 30) {
-                  overflowElements.push({
-                    selector: describe(element),
-                    scrollWidth: element.scrollWidth,
-                    clientWidth: element.clientWidth
+              metrics = await page.evaluate(({ allowedSelectors, expectedViewportWidth }: { allowedSelectors: string[]; expectedViewportWidth: number }) => {
+                const doc = document.documentElement;
+                const hasViewportMeta = Boolean(document.querySelector('meta[name="viewport"]'));
+                const viewportWidth = hasViewportMeta
+                  ? Math.min(window.innerWidth, expectedViewportWidth)
+                  : window.innerWidth;
+                const documentWidth = Math.max(
+                  doc.scrollWidth,
+                  document.body?.scrollWidth ?? 0,
+                  hasViewportMeta ? window.innerWidth : 0
+                );
+                const isAllowed = (element: Element) =>
+                  allowedSelectors.some(selector => {
+                    try {
+                      return element.matches(selector) || Boolean(element.closest(selector));
+                    } catch {
+                      return false;
+                    }
                   });
+                const describe = (el: Element) =>
+                  el.tagName.toLowerCase() +
+                  (el.id ? `#${el.id}` : '') +
+                  (el.classList.length ? `.${Array.from(el.classList).slice(0, 2).join('.')}` : '');
+                const hasBackdropFilter = (s: CSSStyleDeclaration) => {
+                  const bf = s.backdropFilter || (s as unknown as Record<string, string>).webkitBackdropFilter;
+                  return Boolean(bf && bf !== 'none');
+                };
+
+                const overflowElements: Array<{ selector: string; scrollWidth: number; clientWidth: number }> = [];
+                const outOfBoundsElements: Array<{ selector: string; left: number; right: number; width: number }> = [];
+                const brokenImages: string[] = [];
+
+                const bodyStyle = document.body ? getComputedStyle(document.body) : null;
+                const docStyle = getComputedStyle(doc);
+                const bodyOverflowXHidden = bodyStyle?.overflowX === 'hidden' || docStyle.overflowX === 'hidden';
+                let backdropFilterCount =
+                  (hasBackdropFilter(docStyle) ? 1 : 0) + (bodyStyle && hasBackdropFilter(bodyStyle) ? 1 : 0);
+
+                for (const element of Array.from(document.querySelectorAll<HTMLElement>('body *'))) {
+                  const style = getComputedStyle(element);
+                  if (hasBackdropFilter(style)) backdropFilterCount++;
+
+                  if (element.tagName === 'IMG') {
+                    const img = element as HTMLImageElement;
+                    if (img.complete && img.naturalWidth === 0 && brokenImages.length < 10) {
+                      brokenImages.push(img.currentSrc || img.src || img.getAttribute('src') || 'unknown');
+                    }
+                  }
+
+                  if (isAllowed(element)) continue;
+                  if (
+                    style.display === 'none' ||
+                    style.visibility === 'hidden' ||
+                    Number(style.opacity) === 0 ||
+                    element.closest('[aria-hidden="true"], [inert]')
+                  ) {
+                    continue;
+                  }
+                  const rect = element.getBoundingClientRect();
+                  if (rect.width <= 0 || rect.height <= 0) continue;
+                  if (element.scrollWidth > element.clientWidth + 3 && ['auto', 'scroll'].includes(style.overflowX)) {
+                    if (overflowElements.length < 30) {
+                      overflowElements.push({
+                        selector: describe(element),
+                        scrollWidth: element.scrollWidth,
+                        clientWidth: element.clientWidth
+                      });
+                    }
+                  }
+                  if (rect.left < -2 || rect.right > viewportWidth + 2) {
+                    if (outOfBoundsElements.length < 30) {
+                      outOfBoundsElements.push({
+                        selector: describe(element),
+                        left: Math.round(rect.left),
+                        right: Math.round(rect.right),
+                        width: Math.round(rect.width)
+                      });
+                    }
+                  }
                 }
+
+                return {
+                  documentWidth,
+                  viewportWidth,
+                  horizontalOverflow: Math.max(0, documentWidth - viewportWidth),
+                  overflowElements,
+                  outOfBoundsElements,
+                  brokenImages,
+                  bodyOverflowXHidden,
+                  backdropFilterCount
+                };
+              }, { allowedSelectors: input.allowedOverflowSelectors, expectedViewportWidth: viewport.width });
+
+              const { consoleErrors, shaderWarnings, pageErrors, failedRequests, httpErrors } = listeners.snapshot();
+              if (metrics.horizontalOverflow > 1) issues.push(`Document has ${metrics.horizontalOverflow}px horizontal overflow.`);
+              if (metrics.bodyOverflowXHidden) issues.push('Smoothness defect: <body> or <html> has overflow-x: hidden which breaks compositor fast-path scrolling; use overflow-x: clip instead.');
+              if (metrics.backdropFilterCount > 8) issues.push(`Performance defect: ${metrics.backdropFilterCount} elements with backdrop-filter detected; excessive blur on scrolling elements exhausts GPU fillrate.`);
+              if (metrics.outOfBoundsElements.length > 0) issues.push(`${metrics.outOfBoundsElements.length} visible element(s) extend beyond the viewport bounds.`);
+              if (metrics.brokenImages.length > 0) issues.push(`${metrics.brokenImages.length} image(s) failed to load / broken: ${metrics.brokenImages.slice(0, 3).join(', ')}`);
+              if (consoleErrors.length) issues.push(`${consoleErrors.length} browser console error(s).`);
+              if (pageErrors.length) issues.push(`${pageErrors.length} uncaught page error(s).`);
+              if (httpErrors.some(h => new URL(h.url).origin === base.origin)) issues.push('One or more same-origin requests returned HTTP 4xx/5xx.');
+              const localFailedRequests = failedRequests.filter(value => {
+                try { return new URL(value.match(/https?:\/\/\S+/)?.[0] ?? '').origin === base.origin; } catch { return false; }
+              });
+              if (localFailedRequests.length) issues.push(`${localFailedRequests.length} same-origin request(s) failed.`);
+
+              const webglAudit = await auditWebGLCanvases(page, shaderWarnings);
+              for (const webglIssue of webglAudit.issues) issues.push(webglIssue);
+              if (issues.length > 0 || captureMode === 'all') {
+                const shot = await captureLeanScreenshot(page, evidenceDirectory, true);
+                if (shot) { screenshotPath = shot.path; screenshotBytes = shot.bytes; }
               }
-              if (rect.left < -2 || rect.right > viewportWidth + 2) {
-                if (outOfBoundsElements.length < 30) {
-                  outOfBoundsElements.push({
-                    selector: describe(element),
-                    left: Math.round(rect.left),
-                    right: Math.round(rect.right),
-                    width: Math.round(rect.width)
-                  });
-                }
+            } catch (error) {
+              issues.push(error instanceof Error ? error.message : String(error));
+              const shot = await captureLeanScreenshot(page, evidenceDirectory, false);
+              if (shot) { screenshotPath = shot.path; screenshotBytes = shot.bytes; }
+            } finally {
+              if (issues.length > 0) {
+                await mkdir(caseDirectory, { recursive: true });
+                tracePath = path.join(caseDirectory, 'trace.zip');
+                await context.tracing.stopChunk({ path: tracePath }).catch(() => {});
+              } else {
+                await context.tracing.stopChunk().catch(() => {});
               }
             }
 
-            return {
-              documentWidth,
-              viewportWidth,
-              horizontalOverflow: Math.max(0, documentWidth - viewportWidth),
-              overflowElements,
-              outOfBoundsElements,
-              brokenImages,
-              bodyOverflowXHidden,
-              backdropFilterCount
+            const snap = listeners.snapshot();
+            const passed = issues.length === 0;
+            const metricsHash = computeMetricsHash({
+              route,
+              viewport: viewport.name,
+              documentWidth: metrics.documentWidth,
+              viewportWidth: metrics.viewportWidth,
+              horizontalOverflow: metrics.horizontalOverflow,
+              passed,
+              issues
+            });
+            orderedResults[item.orderIndex] = {
+              route,
+              viewport,
+              finalUrl,
+              documentWidth: metrics.documentWidth,
+              viewportWidth: metrics.viewportWidth,
+              horizontalOverflow: metrics.horizontalOverflow,
+              overflowElements: metrics.overflowElements,
+              outOfBoundsElements: metrics.outOfBoundsElements,
+              consoleErrors: snap.consoleErrors,
+              pageErrors: snap.pageErrors,
+              failedRequests: snap.failedRequests,
+              httpErrors: snap.httpErrors,
+              screenshotPath,
+              screenshotBytes,
+              metricsHash,
+              tracePath,
+              cdpMetrics,
+              passed,
+              issues
             };
-          }, input.allowedOverflowSelectors);
-
-          if (metrics.horizontalOverflow > 1) issues.push(`Document has ${metrics.horizontalOverflow}px horizontal overflow.`);
-          if (metrics.bodyOverflowXHidden) issues.push('Smoothness defect: <body> or <html> has overflow-x: hidden which breaks compositor fast-path scrolling; use overflow-x: clip instead.');
-          if (metrics.backdropFilterCount > 8) issues.push(`Performance defect: ${metrics.backdropFilterCount} elements with backdrop-filter detected; excessive blur on scrolling elements exhausts GPU fillrate.`);
-          if (metrics.outOfBoundsElements.length > 0) issues.push(`${metrics.outOfBoundsElements.length} visible element(s) extend beyond the viewport bounds.`);
-          if (metrics.brokenImages.length > 0) issues.push(`${metrics.brokenImages.length} image(s) failed to load / broken: ${metrics.brokenImages.slice(0, 3).join(', ')}`);
-          if (consoleErrors.length) issues.push(`${consoleErrors.length} browser console error(s).`);
-          if (pageErrors.length) issues.push(`${pageErrors.length} uncaught page error(s).`);
-          if (httpErrors.some(item => new URL(item.url).origin === base.origin)) issues.push('One or more same-origin requests returned HTTP 4xx/5xx.');
-          const localFailedRequests = failedRequests.filter(value => {
-            try { return new URL(value.match(/https?:\/\/\S+/)?.[0] ?? '').origin === base.origin; } catch { return false; }
-          });
-          if (localFailedRequests.length) issues.push(`${localFailedRequests.length} same-origin request(s) failed.`);
-
-          const webglAudit = await auditWebGLCanvases(page, shaderWarnings);
-          for (const webglIssue of webglAudit.issues) issues.push(webglIssue);
-          if (issues.length > 0 || captureMode === 'all') {
-            const shot = await captureLeanScreenshot(page, evidenceDirectory, true);
-            if (shot) { screenshotPath = shot.path; screenshotBytes = shot.bytes; }
           }
-        } catch (error) {
-          issues.push(error instanceof Error ? error.message : String(error));
-          const shot = await captureLeanScreenshot(page, evidenceDirectory, false);
-          if (shot) { screenshotPath = shot.path; screenshotBytes = shot.bytes; }
         } finally {
-          if (issues.length > 0) {
-            await mkdir(caseDirectory, { recursive: true });
-            tracePath = path.join(caseDirectory, 'trace.zip');
-            await context.tracing.stop({ path: tracePath }).catch(() => {});
-          } else {
-            await context.tracing.stop().catch(() => {});
-          }
+          await context.tracing.stop().catch(() => {});
           await context.close();
         }
-
-        const passed = issues.length === 0;
-        const metricsHash = computeMetricsHash({
-          route,
-          viewport: viewport.name,
-          documentWidth: metrics.documentWidth,
-          viewportWidth: metrics.viewportWidth,
-          horizontalOverflow: metrics.horizontalOverflow,
-          passed,
-          issues
-        });
-        return {
-          route,
-          viewport,
-          finalUrl,
-          documentWidth: metrics.documentWidth,
-          viewportWidth: metrics.viewportWidth,
-          horizontalOverflow: metrics.horizontalOverflow,
-          overflowElements: metrics.overflowElements,
-          outOfBoundsElements: metrics.outOfBoundsElements,
-          consoleErrors,
-          pageErrors,
-          failedRequests,
-          httpErrors,
-          screenshotPath,
-          screenshotBytes,
-          metricsHash,
-          tracePath,
-          cdpMetrics,
-          passed,
-          issues
-        };
       });
 
       const finishedAt = new Date().toISOString();
-      const passedCases = results.filter(item => item.passed).length;
+      const passedCases = orderedResults.filter(item => item.passed).length;
       const report: ResponsiveInspectionReport = {
         runId, baseUrl: base.href, startedAt, finishedAt, routeCount: routes.length, viewportCount: profiles.length,
-        totalCases: results.length, passedCases, failedCases: results.length - passedCases,
-        overallStatus: passedCases === results.length ? 'pass' : 'fail', results,
+        totalCases: orderedResults.length, passedCases, failedCases: orderedResults.length - passedCases,
+        overallStatus: passedCases === orderedResults.length ? 'pass' : 'fail', results: orderedResults,
         reportPath: path.join(evidenceDirectory, runId, 'responsive-report.json')
       };
       await writeFileAtomicIfChanged(report.reportPath, JSON.stringify(report, null, 2), { skipIfUnchanged: true });
@@ -696,184 +772,222 @@ export class PlaywrightInspector implements BrowserInspectorPort {
     const { AxeBuilder } = await import('@axe-core/playwright');
 
     return sharedPool.runWithBrowser(chromium, async browser => {
-      const tasks: Array<{ route: string; targetUrl: URL; colorScheme: ColorSchemeMode; viewport: ViewportProfile }> = [];
+      interface VisualGroupTask {
+        route: string;
+        targetUrl: URL;
+        viewport: ViewportProfile;
+        schemeCases: Array<{ orderIndex: number; colorScheme: ColorSchemeMode }>;
+      }
+
+      const groups: VisualGroupTask[] = [];
+      let orderIndex = 0;
       for (const routeValue of routes) {
         const route = safeRoute(routeValue);
         const targetUrl = new URL(route, base);
         if (targetUrl.origin !== base.origin) throw new Error('Route escaped the configured localhost origin.');
+
+        const indexByViewportScheme = new Map<string, number>();
         for (const colorScheme of colorSchemes) {
           for (const viewport of profiles) {
-            tasks.push({ route, targetUrl, colorScheme, viewport });
+            indexByViewportScheme.set(`${colorScheme}::${viewport.name}`, orderIndex++);
           }
+        }
+        for (const viewport of profiles) {
+          groups.push({
+            route,
+            targetUrl,
+            viewport,
+            schemeCases: colorSchemes.map(colorScheme => ({
+              orderIndex: indexByViewportScheme.get(`${colorScheme}::${viewport.name}`)!,
+              colorScheme
+            }))
+          });
         }
       }
 
+      const orderedResults = new Array<VisualA11yCaseResult>(orderIndex);
+      const captureMode = input.captureScreenshots ?? 'failures-only';
       let themeToggleCheck: ThemeToggleVerification | null = null;
 
-      const results: VisualA11yCaseResult[] = await mapConcurrent(tasks, 2, async ({ route, targetUrl, colorScheme, viewport }) => {
+      // Reuse 1 BrowserContext per (route, viewport) across light -> dark via page.emulateMedia + tracing chunks
+      await mapConcurrent(groups, 2, async ({ route, targetUrl, viewport, schemeCases }) => {
         const context = await browser.newContext({
           viewport: { width: viewport.width, height: viewport.height },
           screen: { width: viewport.width, height: viewport.height },
           isMobile: viewport.isMobile,
           hasTouch: viewport.hasTouch,
           deviceScaleFactor: viewport.deviceScaleFactor,
-          colorScheme,
+          colorScheme: schemeCases[0]?.colorScheme ?? 'light',
           serviceWorkers: 'block',
           bypassCSP: true
         });
         await context.tracing.start({ screenshots: true, snapshots: false });
         await installLoopbackGuard(context, base.origin);
         await installWebGLTracker(context);
-        const page = await context.newPage();
-        const { consoleErrors, shaderWarnings, pageErrors } = attachPageListeners(page, {
-          trackShaders: true
-        });
 
-        const caseDirectory = path.join(evidenceDirectory, runId, slug(route), colorScheme, viewport.name);
-        await mkdir(caseDirectory, { recursive: true });
-        const captureMode = input.captureScreenshots ?? 'failures-only';
-        let screenshotPath: string | null = null;
-        let screenshotBytes = 0;
-        let finalUrl = targetUrl.href;
-        const ariaSnapshotPath = path.join(caseDirectory, 'aria-snapshot.yml');
-
-        const issues: string[] = [];
-        let axeViolations: VisualA11yCaseResult['axeViolations'] = [];
-        let contrastIssues: VisualA11yCaseResult['contrastIssues'] = [];
-        let incompleteContrast: VisualA11yCaseResult['incompleteContrast'] = [];
-        let typographyIssues: VisualA11yCaseResult['typographyIssues'] = [];
-        let targetSizeIssues: VisualA11yCaseResult['targetSizeIssues'] = [];
-        let occlusionIssues: VisualA11yCaseResult['occlusionIssues'] = [];
-        let polarityIssues: VisualA11yCaseResult['polarityIssues'] = [];
-        let reducedMotionHiddenCount = 0;
-        let fontErrors: string[] = [];
-        let clsScore: number | null = null;
-        let cdpMetrics: VisualA11yCaseResult['cdpMetrics'] = null;
-        let tracePath: string | null = null;
+        let page = await context.newPage();
+        let listeners = attachPageListeners(page, { trackShaders: true });
 
         try {
-          const nav = await navigateAndSettle(page, targetUrl.href, base.origin, input.timeoutMs);
-          finalUrl = nav.finalUrl;
-          if (nav.response && nav.response.status() >= 400) issues.push(`Route returned HTTP ${nav.response.status()}.`);
-          cdpMetrics = await collectCdpMetrics(context, page);
-
-          const axeResults = await new AxeBuilder({ page: page as any })
-            .withTags(['wcag2a', 'wcag2aa', 'wcag21aa', 'wcag22aa'])
-            .analyze();
-          const extracted = extractAxeFindings(axeResults as any);
-          axeViolations = extracted.axeViolations;
-
-          const domMetrics = await page.evaluate(evaluateDomVisualA11y, {
-            colorScheme,
-            expectedSectionPolarity: input.expectedSectionPolarity
-          });
-
-          contrastIssues = [...extracted.axeContrastIssues, ...domMetrics.contrastIssues];
-          incompleteContrast = extracted.incompleteContrast;
-          typographyIssues = domMetrics.typographyIssues;
-          targetSizeIssues = domMetrics.targetSizeIssues;
-          occlusionIssues = domMetrics.occlusionIssues;
-          polarityIssues = domMetrics.polarityIssues;
-          fontErrors = domMetrics.fontErrors;
-          clsScore = domMetrics.clsScore;
-
-          const ariaYaml = await page.locator('body').ariaSnapshot({ mode: 'ai', boxes: true }).catch(() => '');
-          await writeFileAtomicIfChanged(ariaSnapshotPath, ariaYaml || '# ariaSnapshot unavailable', { skipIfUnchanged: true });
-
-          if (input.testReducedMotion) {
-            await page.emulateMedia({ reducedMotion: 'reduce' });
-            await page.waitForTimeout(100);
-            reducedMotionHiddenCount = await page.evaluate(() => {
-              let hidden = 0;
-              for (const el of Array.from(document.querySelectorAll<HTMLElement>('h1, h2, main > section, [data-reveal]'))) {
-                const s = getComputedStyle(el);
-                const rect = el.getBoundingClientRect();
-                if (s.display !== 'none' && rect.height > 10 && (Number(s.opacity) === 0 || s.visibility === 'hidden')) {
-                  hidden++;
-                }
-              }
-              return hidden;
-            });
-          }
-
-          const webglAudit = await auditWebGLCanvases(page, shaderWarnings);
-          for (const webglIssue of webglAudit.issues) issues.push(`[${colorScheme}] ${webglIssue}`);
-
-          if (axeViolations.length > 0) issues.push(`[${colorScheme}] ${axeViolations.length} axe-core WCAG violation rule(s).`);
-          if (domMetrics.contrastIssues.length > 0) issues.push(`[${colorScheme}] ${domMetrics.contrastIssues.length} rendered low-contrast/invisible text pair(s).`);
-          if (occlusionIssues.length > 0) issues.push(`[${colorScheme}] ${occlusionIssues.length} interactive control(s) occluded by another layer.`);
-          if (targetSizeIssues.length > 0) issues.push(`[${colorScheme}] ${targetSizeIssues.length} interactive target(s) smaller than 24x24 CSS px.`);
-          if (polarityIssues.length > 0) issues.push(`[${colorScheme}] ${polarityIssues.length} section(s) violated expected follow-active-theme polarity.`);
-          if (typographyIssues.some(item => item.kind === 'clipped-text' || item.kind === 'tiny-text')) {
-            issues.push(`[${colorScheme}] Typography clipping or sub-11px text detected.`);
-          }
-          if (fontErrors.length > 0) issues.push(`[${colorScheme}] Webfont load errors: ${fontErrors.join(', ')}`);
-          if (reducedMotionHiddenCount > 0) issues.push(`[${colorScheme}] ${reducedMotionHiddenCount} primary section/heading(s) remained hidden under prefers-reduced-motion: reduce.`);
-          if (consoleErrors.length > 0) issues.push(`[${colorScheme}] ${consoleErrors.length} console error(s).`);
-          if (pageErrors.length > 0) issues.push(`[${colorScheme}] ${pageErrors.length} uncaught page error(s).`);
-
-          if (issues.length > 0 || captureMode === 'all') {
-            if (input.testReducedMotion) {
-              await page.emulateMedia({ reducedMotion: 'no-preference' }).catch(() => undefined);
+          for (const { orderIndex: idx, colorScheme } of schemeCases) {
+            if (page.isClosed()) {
+              page = await context.newPage();
+              listeners = attachPageListeners(page, { trackShaders: true });
             }
-            const shot = await captureLeanScreenshot(page, evidenceDirectory, true);
-            if (shot) { screenshotPath = shot.path; screenshotBytes = shot.bytes; }
+            listeners.reset();
+            await context.tracing.startChunk();
+
+            const caseDirectory = path.join(evidenceDirectory, runId, slug(route), colorScheme, viewport.name);
+            await mkdir(caseDirectory, { recursive: true });
+            let screenshotPath: string | null = null;
+            let screenshotBytes = 0;
+            let finalUrl = targetUrl.href;
+            const ariaSnapshotPath = path.join(caseDirectory, 'aria-snapshot.yml');
+
+            const issues: string[] = [];
+            let axeViolations: VisualA11yCaseResult['axeViolations'] = [];
+            let contrastIssues: VisualA11yCaseResult['contrastIssues'] = [];
+            let incompleteContrast: VisualA11yCaseResult['incompleteContrast'] = [];
+            let typographyIssues: VisualA11yCaseResult['typographyIssues'] = [];
+            let targetSizeIssues: VisualA11yCaseResult['targetSizeIssues'] = [];
+            let occlusionIssues: VisualA11yCaseResult['occlusionIssues'] = [];
+            let polarityIssues: VisualA11yCaseResult['polarityIssues'] = [];
+            let reducedMotionHiddenCount = 0;
+            let fontErrors: string[] = [];
+            let clsScore: number | null = null;
+            let cdpMetrics: VisualA11yCaseResult['cdpMetrics'] = null;
+            let tracePath: string | null = null;
+
+            try {
+              await page.emulateMedia({ colorScheme, reducedMotion: 'no-preference' });
+              const nav = await navigateAndSettle(page, targetUrl.href, base.origin, input.timeoutMs);
+              finalUrl = nav.finalUrl;
+              if (nav.response && nav.response.status() >= 400) issues.push(`Route returned HTTP ${nav.response.status()}.`);
+              cdpMetrics = await collectCdpMetrics(context, page);
+
+              const axeResults = await new AxeBuilder({ page: page as any })
+                .withTags(['wcag2a', 'wcag2aa', 'wcag21aa', 'wcag22aa'])
+                .analyze();
+              const extracted = extractAxeFindings(axeResults as any);
+              axeViolations = extracted.axeViolations;
+
+              const domMetrics = await page.evaluate(evaluateDomVisualA11y, {
+                colorScheme,
+                expectedSectionPolarity: input.expectedSectionPolarity
+              });
+
+              contrastIssues = [...extracted.axeContrastIssues, ...domMetrics.contrastIssues];
+              incompleteContrast = extracted.incompleteContrast;
+              typographyIssues = domMetrics.typographyIssues;
+              targetSizeIssues = domMetrics.targetSizeIssues;
+              occlusionIssues = domMetrics.occlusionIssues;
+              polarityIssues = domMetrics.polarityIssues;
+              fontErrors = domMetrics.fontErrors;
+              clsScore = domMetrics.clsScore;
+
+              const ariaYaml = await page.locator('body').ariaSnapshot({ mode: 'ai', boxes: true }).catch(() => '');
+              await writeFileAtomicIfChanged(ariaSnapshotPath, ariaYaml || '# ariaSnapshot unavailable', { skipIfUnchanged: true });
+
+              if (input.testReducedMotion) {
+                await page.emulateMedia({ colorScheme, reducedMotion: 'reduce' });
+                await page.waitForTimeout(100);
+                reducedMotionHiddenCount = await page.evaluate(() => {
+                  let hidden = 0;
+                  for (const el of Array.from(document.querySelectorAll<HTMLElement>('h1, h2, main > section, [data-reveal]'))) {
+                    const s = getComputedStyle(el);
+                    const rect = el.getBoundingClientRect();
+                    if (s.display !== 'none' && rect.height > 10 && (Number(s.opacity) === 0 || s.visibility === 'hidden')) {
+                      hidden++;
+                    }
+                  }
+                  return hidden;
+                });
+              }
+
+              const { consoleErrors, shaderWarnings, pageErrors } = listeners.snapshot();
+              const webglAudit = await auditWebGLCanvases(page, shaderWarnings);
+              for (const webglIssue of webglAudit.issues) issues.push(`[${colorScheme}] ${webglIssue}`);
+
+              if (axeViolations.length > 0) issues.push(`[${colorScheme}] ${axeViolations.length} axe-core WCAG violation rule(s).`);
+              if (domMetrics.contrastIssues.length > 0) issues.push(`[${colorScheme}] ${domMetrics.contrastIssues.length} rendered low-contrast/invisible text pair(s).`);
+              if (occlusionIssues.length > 0) issues.push(`[${colorScheme}] ${occlusionIssues.length} interactive control(s) occluded by another layer.`);
+              if (targetSizeIssues.length > 0) issues.push(`[${colorScheme}] ${targetSizeIssues.length} interactive target(s) smaller than 24x24 CSS px.`);
+              if (polarityIssues.length > 0) issues.push(`[${colorScheme}] ${polarityIssues.length} section(s) violated expected follow-active-theme polarity.`);
+              if (typographyIssues.some(item => item.kind === 'clipped-text' || item.kind === 'tiny-text')) {
+                issues.push(`[${colorScheme}] Typography clipping or sub-11px text detected.`);
+              }
+              if (fontErrors.length > 0) issues.push(`[${colorScheme}] Webfont load errors: ${fontErrors.join(', ')}`);
+              if (reducedMotionHiddenCount > 0) issues.push(`[${colorScheme}] ${reducedMotionHiddenCount} primary section/heading(s) remained hidden under prefers-reduced-motion: reduce.`);
+              if (consoleErrors.length > 0) issues.push(`[${colorScheme}] ${consoleErrors.length} console error(s).`);
+              if (pageErrors.length > 0) issues.push(`[${colorScheme}] ${pageErrors.length} uncaught page error(s).`);
+
+              if (issues.length > 0 || captureMode === 'all') {
+                if (input.testReducedMotion) {
+                  await page.emulateMedia({ colorScheme, reducedMotion: 'no-preference' }).catch(() => undefined);
+                }
+                const shot = await captureLeanScreenshot(page, evidenceDirectory, true);
+                if (shot) { screenshotPath = shot.path; screenshotBytes = shot.bytes; }
+              }
+            } catch (error) {
+              issues.push(error instanceof Error ? error.message : String(error));
+              const shot = await captureLeanScreenshot(page, evidenceDirectory, false);
+              if (shot) { screenshotPath = shot.path; screenshotBytes = shot.bytes; }
+              await writeFileAtomicIfChanged(ariaSnapshotPath, '# ariaSnapshot skipped due to error', { skipIfUnchanged: true }).catch(() => undefined);
+            } finally {
+              if (issues.length > 0) {
+                tracePath = path.join(caseDirectory, 'trace.zip');
+                await context.tracing.stopChunk({ path: tracePath }).catch(() => {});
+              } else {
+                await context.tracing.stopChunk().catch(() => {});
+              }
+            }
+
+            const snap = listeners.snapshot();
+            const passed = issues.length === 0;
+            const metricsHash = computeMetricsHash({
+              route,
+              colorScheme,
+              viewport: viewport.name,
+              axeViolations: axeViolations.length,
+              contrastIssues: contrastIssues.length,
+              typographyIssues: typographyIssues.length,
+              targetSizeIssues: targetSizeIssues.length,
+              occlusionIssues: occlusionIssues.length,
+              polarityIssues: polarityIssues.length,
+              reducedMotionHiddenCount,
+              passed
+            });
+            orderedResults[idx] = {
+              route,
+              colorScheme,
+              viewport,
+              finalUrl,
+              axeViolations,
+              contrastIssues,
+              incompleteContrast,
+              typographyIssues,
+              targetSizeIssues,
+              occlusionIssues,
+              polarityIssues,
+              reducedMotionHiddenCount,
+              fontErrors,
+              clsScore,
+              ariaSnapshotPath,
+              screenshotPath,
+              screenshotBytes,
+              metricsHash,
+              tracePath,
+              cdpMetrics,
+              consoleErrors: snap.consoleErrors,
+              pageErrors: snap.pageErrors,
+              passed,
+              issues
+            };
           }
-        } catch (error) {
-          issues.push(error instanceof Error ? error.message : String(error));
-          const shot = await captureLeanScreenshot(page, evidenceDirectory, false);
-          if (shot) { screenshotPath = shot.path; screenshotBytes = shot.bytes; }
-          await writeFileAtomicIfChanged(ariaSnapshotPath, '# ariaSnapshot skipped due to error', { skipIfUnchanged: true }).catch(() => undefined);
         } finally {
-          if (issues.length > 0) {
-            tracePath = path.join(caseDirectory, 'trace.zip');
-            await context.tracing.stop({ path: tracePath }).catch(() => {});
-          } else {
-            await context.tracing.stop().catch(() => {});
-          }
+          await context.tracing.stop().catch(() => {});
           await context.close();
         }
-
-        const passed = issues.length === 0;
-        const metricsHash = computeMetricsHash({
-          route,
-          colorScheme,
-          viewport: viewport.name,
-          axeViolations: axeViolations.length,
-          contrastIssues: contrastIssues.length,
-          typographyIssues: typographyIssues.length,
-          targetSizeIssues: targetSizeIssues.length,
-          occlusionIssues: occlusionIssues.length,
-          polarityIssues: polarityIssues.length,
-          reducedMotionHiddenCount,
-          passed
-        });
-        return {
-          route,
-          colorScheme,
-          viewport,
-          finalUrl,
-          axeViolations,
-          contrastIssues,
-          incompleteContrast,
-          typographyIssues,
-          targetSizeIssues,
-          occlusionIssues,
-          polarityIssues,
-          reducedMotionHiddenCount,
-          fontErrors,
-          clsScore,
-          ariaSnapshotPath,
-          screenshotPath,
-          screenshotBytes,
-          metricsHash,
-          tracePath,
-          cdpMetrics,
-          consoleErrors,
-          pageErrors,
-          passed,
-          issues
-        };
       });
 
       if (input.themeToggleSelector) {
@@ -923,10 +1037,10 @@ export class PlaywrightInspector implements BrowserInspectorPort {
       }
 
       const finishedAt = new Date().toISOString();
-      const passedCases = results.filter(item => item.passed).length;
-      const totalContrastViolations = results.reduce((sum, item) => sum + item.contrastIssues.length, 0);
-      const totalAxeViolations = results.reduce((sum, item) => sum + item.axeViolations.length, 0);
-      const totalIncompleteContrast = results.reduce((sum, item) => sum + item.incompleteContrast.length, 0);
+      const passedCases = orderedResults.filter(item => item.passed).length;
+      const totalContrastViolations = orderedResults.reduce((sum, item) => sum + item.contrastIssues.length, 0);
+      const totalAxeViolations = orderedResults.reduce((sum, item) => sum + item.axeViolations.length, 0);
+      const totalIncompleteContrast = orderedResults.reduce((sum, item) => sum + item.incompleteContrast.length, 0);
       const toggleFailed = themeToggleCheck !== null && !themeToggleCheck.changed;
       const report: VisualA11yAuditReport = {
         runId,
@@ -934,15 +1048,15 @@ export class PlaywrightInspector implements BrowserInspectorPort {
         startedAt,
         finishedAt,
         testedColorSchemes: colorSchemes,
-        totalCases: results.length,
+        totalCases: orderedResults.length,
         passedCases,
-        failedCases: results.length - passedCases,
+        failedCases: orderedResults.length - passedCases,
         totalContrastViolations,
         totalAxeViolations,
         totalIncompleteContrast,
         themeToggleCheck,
-        overallStatus: passedCases === results.length && !toggleFailed ? 'pass' : 'fail',
-        results,
+        overallStatus: passedCases === orderedResults.length && !toggleFailed ? 'pass' : 'fail',
+        results: orderedResults,
         reportPath: path.join(evidenceDirectory, runId, 'visual-a11y-report.json')
       };
       await writeFileAtomicIfChanged(report.reportPath, JSON.stringify(report, null, 2), { skipIfUnchanged: true });

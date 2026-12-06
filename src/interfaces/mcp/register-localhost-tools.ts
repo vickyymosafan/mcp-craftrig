@@ -1,13 +1,16 @@
 import path from 'node:path';
 import * as z from 'zod/v4';
 import { waitForLocalUrl } from '../../infrastructure/runtime/localhost-readiness.js';
-import { enforceEvidenceQuota } from '../../infrastructure/persistence/evidence-store.js';
+import { enforceEvidenceQuota, shouldRunPeriodicQuota } from '../../infrastructure/persistence/evidence-store.js';
 import { toInteractionActions, toVisualA11yAuditInput } from './input-normalizers.js';
 import {
   actionSchema,
   captureModes,
+  detailLevels,
   emitProgress,
   errorResult,
+  formatResponsiveReportForWire,
+  formatVisualA11yReportForWire,
   isRequestAborted,
   result,
   viewportSchema,
@@ -18,7 +21,7 @@ export function registerLocalhostTools(ctx: McpRegistrationContext): void {
   const { deps, evidenceQuotaBytes, buildToolFinalBundle, registerLocalhostTool } = ctx;
 
   registerLocalhostTool('discover_routes', {
-    description: 'Open a localhost entry route and discover same-origin anchor routes. Supplement this with source-router inspection because hidden, authenticated, or programmatic routes may not be linked from the page.',
+    description: 'Discover same-origin anchor routes from a localhost entry URL.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
     inputSchema: z.object({
       baseUrl: z.string().url(),
@@ -29,7 +32,7 @@ export function registerLocalhostTools(ctx: McpRegistrationContext): void {
   });
 
   registerLocalhostTool('wait_for_ready', {
-    description: 'Poll a loopback URL until the development site responds. Only localhost/127.0.0.1/::1 URLs are accepted.',
+    description: 'Poll a loopback URL (localhost/127.0.0.1/::1) until it responds.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
     inputSchema: z.object({
       url: z.string().url(),
@@ -40,7 +43,7 @@ export function registerLocalhostTools(ctx: McpRegistrationContext): void {
   });
 
   registerLocalhostTool('start_dev_server', {
-    description: 'Start an allowlisted package.json dev/start/preview script inside the configured workspace. Does not run arbitrary shell commands.',
+    description: 'Start an allowlisted package.json script (dev/start/preview) inside the workspace.',
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
     inputSchema: z.object({
       packageManager: z.enum(['npm', 'pnpm', 'yarn', 'bun']).default('npm'),
@@ -51,7 +54,7 @@ export function registerLocalhostTools(ctx: McpRegistrationContext): void {
   });
 
   registerLocalhostTool('ensure_dev_server', {
-    description: 'Idempotently ensure a development server is running for an allowlisted package.json script. Reuses existing active process if already running without port collisions.',
+    description: 'Idempotently start or reuse an active allowlisted workspace dev server.',
     annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
     inputSchema: z.object({
       packageManager: z.enum(['npm', 'pnpm', 'yarn', 'bun']).default('npm'),
@@ -62,7 +65,7 @@ export function registerLocalhostTools(ctx: McpRegistrationContext): void {
   });
 
   registerLocalhostTool('get_server_status', {
-    description: 'Read status and bounded logs for a development server started by this MCP process.',
+    description: 'Read status and bounded logs for a tracked local dev server.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
     inputSchema: z.object({ processId: z.string().uuid() })
   }, async ({ processId }) => {
@@ -70,7 +73,7 @@ export function registerLocalhostTools(ctx: McpRegistrationContext): void {
   });
 
   registerLocalhostTool('stop_dev_server', {
-    description: 'Stop only a development server process started and tracked by this MCP process. Auto-runs final disk file-sync audit (stale-tab warning) and emits a Conventional Commits 1.0.0 message (no push).',
+    description: 'Stop a tracked local dev server and emit final disk fileSyncAudit + Conventional Commit (no push).',
     annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: true },
     inputSchema: z.object({ processId: z.string().uuid() })
   }, async ({ processId }) => {
@@ -87,7 +90,7 @@ export function registerLocalhostTools(ctx: McpRegistrationContext): void {
   });
 
   registerLocalhostTool('inspect_responsive', {
-    description: 'Open a localhost website using Playwright. Inspect each route across the default 13 viewport profiles or supplied profiles; collect lean JPEG screenshots (failures-only by default, SHA-256 deduplicated), DOM overflow metrics + metricsHash, console/page/network errors, and a JSON report. On PASS, auto-runs final disk file-sync audit and emits a Conventional Commits 1.0.0 message (no push).',
+    description: 'Inspect localhost routes across 13 viewports for overflow, WebGL, and errors; saves full JSON to reportPath and returns compact summary (or full via detailLevel). Emits fileSyncAudit + Conventional Commit on PASS.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
     inputSchema: z.object({
       baseUrl: z.string().url(),
@@ -96,6 +99,7 @@ export function registerLocalhostTools(ctx: McpRegistrationContext): void {
       timeoutMs: z.number().int().min(1000).max(120000).default(deps.browserTimeoutMs),
       allowedOverflowSelectors: z.array(z.string()).default([]),
       captureScreenshots: z.enum(captureModes).default('failures-only'),
+      detailLevel: z.enum(detailLevels).default('compact'),
       planId: z.string().uuid().nullable().optional(),
       taskId: z.string().uuid().nullable().optional(),
       createdBy: z.string().default('responsive-qa-agent')
@@ -138,10 +142,12 @@ export function registerLocalhostTools(ctx: McpRegistrationContext): void {
         },
         createdBy: input.createdBy
       });
-      const protectedRel = await deps.taskService.getProtectedEvidencePaths();
-      const protectedAbs = new Set([...protectedRel].map(rel => path.resolve(deps.workspaceRoot, rel)));
-      protectedAbs.add(path.resolve(report.reportPath));
-      await enforceEvidenceQuota(evidenceDirectory, evidenceQuotaBytes, protectedAbs).catch(() => undefined);
+      if (shouldRunPeriodicQuota(evidenceDirectory)) {
+        const protectedRel = await deps.taskService.getProtectedEvidencePaths();
+        const protectedAbs = new Set([...protectedRel].map(rel => path.resolve(deps.workspaceRoot, rel)));
+        protectedAbs.add(path.resolve(report.reportPath));
+        await enforceEvidenceQuota(evidenceDirectory, evidenceQuotaBytes, protectedAbs).catch(() => undefined);
+      }
       const finalBundle = report.overallStatus === 'pass'
         ? await buildToolFinalBundle({
           planId: input.planId ?? null,
@@ -152,7 +158,7 @@ export function registerLocalhostTools(ctx: McpRegistrationContext): void {
         })
         : undefined;
       return result({
-        ...report,
+        ...formatResponsiveReportForWire(report, input.detailLevel ?? 'compact'),
         evidenceId: evidence.id,
         ...(finalBundle ?? {}),
         nextAction: report.overallStatus === 'pass'
@@ -163,7 +169,7 @@ export function registerLocalhostTools(ctx: McpRegistrationContext): void {
   });
 
   registerLocalhostTool('run_interaction_scenario', {
-    description: 'Run an explicit, bounded interaction scenario on localhost using Playwright. Supports click/fill/check/select/press/visibility/text assertions. On PASS, auto-runs final disk file-sync audit and emits a Conventional Commits 1.0.0 message (no push).',
+    description: 'Execute bounded non-destructive Playwright interaction steps on localhost; emits fileSyncAudit + Conventional Commit on PASS.',
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
     inputSchema: z.object({
       baseUrl: z.string().url(),
@@ -213,7 +219,7 @@ export function registerLocalhostTools(ctx: McpRegistrationContext): void {
   });
 
   registerLocalhostTool('audit_visual_a11y', {
-    description: 'Run automated dual-theme (light/dark) visual, contrast (@axe-core/playwright + alpha-composited DOM guard), typography, occlusion, target-size, reduced-motion, and ARIA snapshot audit on localhost. On PASS, emits a Conventional Commits 1.0.0 message (no push).',
+    description: 'Run dual-theme (light/dark) axe-core, alpha-composited contrast, polarity, typography, occlusion, reduced-motion, and WebGL audit; returns compact summary + reportPath and emits fileSyncAudit + Conventional Commit on PASS.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
     inputSchema: z.object({
       baseUrl: z.string().url(),
@@ -224,6 +230,7 @@ export function registerLocalhostTools(ctx: McpRegistrationContext): void {
       themeToggleSelector: z.string().min(1).max(200).optional(),
       testReducedMotion: z.boolean().default(true),
       captureScreenshots: z.enum(captureModes).default('failures-only'),
+      detailLevel: z.enum(detailLevels).default('compact'),
       timeoutMs: z.number().int().min(1000).max(120000).default(deps.browserTimeoutMs),
       planId: z.string().uuid().nullable().optional(),
       taskId: z.string().uuid().nullable().optional(),
@@ -276,10 +283,12 @@ export function registerLocalhostTools(ctx: McpRegistrationContext): void {
         },
         createdBy: input.createdBy
       });
-      const protectedRel = await deps.taskService.getProtectedEvidencePaths();
-      const protectedAbs = new Set([...protectedRel].map(rel => path.resolve(deps.workspaceRoot, rel)));
-      protectedAbs.add(path.resolve(report.reportPath));
-      await enforceEvidenceQuota(evidenceDirectory, evidenceQuotaBytes, protectedAbs).catch(() => undefined);
+      if (shouldRunPeriodicQuota(evidenceDirectory)) {
+        const protectedRel = await deps.taskService.getProtectedEvidencePaths();
+        const protectedAbs = new Set([...protectedRel].map(rel => path.resolve(deps.workspaceRoot, rel)));
+        protectedAbs.add(path.resolve(report.reportPath));
+        await enforceEvidenceQuota(evidenceDirectory, evidenceQuotaBytes, protectedAbs).catch(() => undefined);
+      }
       const finalBundle = report.overallStatus === 'pass'
         ? await buildToolFinalBundle({
           planId: input.planId ?? null,
@@ -290,7 +299,7 @@ export function registerLocalhostTools(ctx: McpRegistrationContext): void {
         })
         : undefined;
       return result({
-        ...report,
+        ...formatVisualA11yReportForWire(report, input.detailLevel ?? 'compact'),
         evidenceId: evidence.id,
         ...(finalBundle ?? {}),
         nextAction: report.overallStatus === 'pass'

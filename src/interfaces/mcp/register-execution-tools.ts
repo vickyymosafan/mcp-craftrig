@@ -22,10 +22,17 @@ import {
 } from './mcp-context.js';
 
 export function registerExecutionTools(ctx: McpRegistrationContext): void {
-  const { deps, registeredToolNames, assertWorkspacePaths, readWorkingTreeOnce, registerCraftrigTool } = ctx;
+  const {
+    deps,
+    registeredToolNames,
+    assertWorkspacePaths,
+    readWorkingTreeOnce,
+    registerCraftrigTool,
+    registerCraftrigNoArgTool
+  } = ctx;
 
   registerCraftrigTool('claim_task', {
-    description: 'Claim a ready task for one agent and optionally acquire exclusive write locks on workspace-relative ownedPaths. Rejects duplicate task ownership and overlapping active file locks.',
+    description: 'Claim a ready task for one agent and optionally acquire exclusive write locks on ownedPaths.',
     annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
     inputSchema: z.object({
       taskId: z.string().uuid(),
@@ -44,7 +51,7 @@ export function registerExecutionTools(ctx: McpRegistrationContext): void {
   });
 
   registerCraftrigTool('claim_ready_batch', {
-    description: 'Atomically claim multiple ready tasks simultaneously for a swarm of parallel agents. Validates dependencies and partitions file locks without starvation or race conditions.',
+    description: 'Atomically claim multiple dependency-ready tasks with disjoint file locks for parallel subagents.',
     annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
     inputSchema: z.object({
       planId: z.string().uuid(),
@@ -68,7 +75,7 @@ export function registerExecutionTools(ctx: McpRegistrationContext): void {
   });
 
   registerCraftrigTool('heartbeat_task', {
-    description: 'Send a heartbeat for an active in-progress task lease. Extends the expiration timestamp to prevent auto-recovery during long-running tasks.',
+    description: 'Extend the active lease on an in-progress task and its locks.',
     annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
     inputSchema: z.object({
       taskId: z.string().uuid(),
@@ -82,7 +89,7 @@ export function registerExecutionTools(ctx: McpRegistrationContext): void {
   });
 
   registerCraftrigTool('acquire_file_locks', {
-    description: 'Acquire exclusive path-level write locks for a claimed in-progress task. Rejects conflicting or overlapping paths held by another active task.',
+    description: 'Acquire exclusive path-level write locks for an in-progress task; rejects overlapping locks.',
     annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
     inputSchema: z.object({
       taskId: z.string().uuid(),
@@ -99,7 +106,7 @@ export function registerExecutionTools(ctx: McpRegistrationContext): void {
   });
 
   registerCraftrigTool('release_file_locks', {
-    description: 'Release path-level file locks owned by the claiming agent on an in-progress task (or all locks held by that task when paths is omitted).',
+    description: 'Release owned path locks for an in-progress task (or all its locks if paths omitted).',
     annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
     inputSchema: z.object({
       taskId: z.string().uuid(),
@@ -117,7 +124,7 @@ export function registerExecutionTools(ctx: McpRegistrationContext): void {
   });
 
   registerCraftrigTool('list_file_locks', {
-    description: 'List active path-level file locks, optionally filtered by planId, taskId, or overlapping workspace path.',
+    description: 'List active path locks filtered by planId, taskId, or overlapping path.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
     inputSchema: z.object({
       planId: z.string().uuid().optional(),
@@ -133,7 +140,7 @@ export function registerExecutionTools(ctx: McpRegistrationContext): void {
   });
 
   registerCraftrigTool('recover_stale_locks', {
-    description: 'Recover stale or orphaned file locks held by completed/failed tasks or abandoned agent leases.',
+    description: 'Recover orphaned or expired file locks and leases.',
     annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
     inputSchema: z.object({
       planId: z.string().uuid().optional(),
@@ -149,7 +156,7 @@ export function registerExecutionTools(ctx: McpRegistrationContext): void {
   });
 
   registerCraftrigTool('check_file_sync', {
-    description: 'Optimistic concurrency pre-edit/pre-save guard. Checks target workspace paths against active file locks (case-insensitive) and on-disk SHA-256/mtime drift relative to the lock baseline so agents reload stale buffers instead of triggering IDE Compare/Overwrite conflicts.',
+    description: 'Pre-edit concurrency guard: checks case-insensitive active locks and on-disk SHA-256 drift to prevent Compare/Overwrite conflicts.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
     inputSchema: z.object({
       paths: z.array(ownedPathSchema).min(1).max(200),
@@ -172,7 +179,7 @@ export function registerExecutionTools(ctx: McpRegistrationContext): void {
   });
 
   registerCraftrigTool('doctor', {
-    description: 'Run a one-shot Craftrig superpowers workspace diagnostic: checks active/expired file locks, on-disk drift (Compare/Overwrite risk), IDE watcher exclusions for .craftrig/**, storage health, git working tree state, and MCP tool-name compliance.',
+    description: 'Workspace health check: active/expired locks, disk drift (Compare/Overwrite risk), IDE watcher settings, storage, git tree, and tool-name compliance.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
     inputSchema: z.object({ planId: z.string().uuid().optional() })
   }, async ({ planId }, toolCtx) => {
@@ -268,7 +275,7 @@ export function registerExecutionTools(ctx: McpRegistrationContext): void {
   });
 
   registerCraftrigTool('complete_task', {
-    description: 'Complete, block, or fail a claimed task. Completed tasks that require evidence must include at least one existing evidence ID. Optionally attach a structured handoff (summary, changedFiles, contracts, decisions, testsRun) so downstream subagents receive concise context without transcript bloat.',
+    description: 'Complete, block, or fail a claimed task with evidence IDs and optional structured handoff; auto-emits fileSyncAudit + Conventional Commit when all tasks finish.',
     annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
     inputSchema: z.object({
       taskId: z.string().uuid(),
@@ -280,29 +287,30 @@ export function registerExecutionTools(ctx: McpRegistrationContext): void {
   }, async ({ taskId, status, evidenceIds, reason, handoff }) => {
     try {
       const task = await deps.taskService.completeTask(taskId, status, evidenceIds, reason ?? null, handoff ?? null);
-      const checklistPath = await deps.checklistWriter.write(task.planId);
       if (status === 'completed') {
         const snapshot = await deps.taskService.getPlan(task.planId);
         const allCompleted = snapshot.tasks.length > 0 && snapshot.tasks.every(t => t.status === 'completed');
         if (allCompleted) {
           const workingTree = await readWorkingTreeOnce();
-          const conventionalCommit = await deps.taskService.buildConventionalCommit(task.planId, {
-            preloadedWorkingTree: workingTree
-          });
-          const fileSyncAudit = await deps.taskService.buildFinalFileSyncAudit(
+          const { conventionalCommit, fileSyncAudit } = await deps.taskService.buildPlanFinalArtifacts(
             task.planId,
-            conventionalCommit.changedFiles,
             workingTree
           );
+          const checklistPath = await deps.checklistWriter.write(task.planId, {
+            conventionalCommit,
+            fileSyncAudit,
+            preloadedWorkingTree: workingTree
+          });
           return result({ task, checklistPath, conventionalCommit, fileSyncAudit, finalOutputRequirement: FINAL_OUTPUT_REQUIREMENT });
         }
       }
+      const checklistPath = await deps.checklistWriter.write(task.planId);
       return result({ task, checklistPath });
     } catch (error) { return errorResult(error); }
   });
 
   registerCraftrigTool('record_evidence', {
-    description: 'Record auditable evidence for a plan or task. Evidence paths must be workspace-relative; do not record an assertion as evidence without an artifact or reproducible source.',
+    description: 'Record auditable workspace-relative file or HTTPS URI evidence for a plan or task.',
     annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
     inputSchema: z.object({
       planId: z.string().uuid().nullable().optional(),
@@ -329,7 +337,7 @@ export function registerExecutionTools(ctx: McpRegistrationContext): void {
   });
 
   registerCraftrigTool('update_quality_checkpoint', {
-    description: 'Update one quality checkpoint. PASS requires evidence IDs. NOT_APPLICABLE requires an explicit rationale. Use FAIL or BLOCKED when a criterion is not met.',
+    description: 'Update a quality checkpoint; PASS requires valid plan-scoped evidence, FAIL/BLOCKED/NOT_APPLICABLE requires reason.',
     annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
     inputSchema: z.object({
       planId: z.string().uuid(),
@@ -347,7 +355,7 @@ export function registerExecutionTools(ctx: McpRegistrationContext): void {
   });
 
   registerCraftrigTool('evaluate_quality_gate', {
-    description: 'Evaluate required acceptance checkpoints for a plan. A PASS is impossible while any required checkpoint is pending, failed, blocked, or missing valid evidence. On PASS, automatically returns a Conventional Commits 1.0.0 message (no push).',
+    description: 'Evaluate all required checkpoints and tasks; emits fileSyncAudit + Conventional Commits 1.0.0 (no push) on PASS.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
     inputSchema: z.object({ planId: z.string().uuid() })
   }, async ({ planId }) => {
@@ -355,7 +363,7 @@ export function registerExecutionTools(ctx: McpRegistrationContext): void {
   });
 
   registerCraftrigTool('prepare_commit_message', {
-    description: 'Generate a Conventional Commits 1.0.0 git commit message summarizing verified plan tasks and/or current workspace git changes without pushing (noPush: true). Use before finishing any task or final output.',
+    description: 'Generate a Conventional Commits 1.0.0 message (noPush: true) + disk fileSyncAudit for a plan or workspace git changes.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
     inputSchema: z.object({
       planId: z.string().uuid().optional(),
@@ -405,7 +413,7 @@ export function registerExecutionTools(ctx: McpRegistrationContext): void {
   });
 
   registerCraftrigTool('increment_repair_iteration', {
-    description: 'Consume one repair-loop iteration from the plan budget. If the budget is exhausted, the task must be escalated instead of looping indefinitely.',
+    description: 'Consume one repair-loop iteration from plan budget; rejects once exhausted.',
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
     inputSchema: z.object({ planId: z.string().uuid() })
   }, async ({ planId }) => {
@@ -413,7 +421,7 @@ export function registerExecutionTools(ctx: McpRegistrationContext): void {
   });
 
   registerCraftrigTool('invalidate_checkpoints', {
-    description: 'Invalidate quality checkpoints after a source/configuration change so stale PASS results cannot be reused.',
+    description: 'Invalidate stale quality checkpoints after source or configuration changes.',
     annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
     inputSchema: z.object({
       planId: z.string().uuid(),
@@ -429,7 +437,7 @@ export function registerExecutionTools(ctx: McpRegistrationContext): void {
   });
 
   registerCraftrigTool('reopen_task', {
-    description: 'Reopen a task and optionally all downstream dependent tasks after a requirement change or regression. Existing evidence remains in history but is detached from the reopened tasks.',
+    description: 'Reopen a task (optionally cascading downstream) and invalidate plan checkpoints.',
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: true },
     inputSchema: z.object({
       taskId: z.string().uuid(),
@@ -445,17 +453,16 @@ export function registerExecutionTools(ctx: McpRegistrationContext): void {
   });
 
   registerCraftrigTool('list_modules', {
-    description: 'Search or list the 70 engineering and governance modules available in the capability catalog.',
+    description: 'List or filter the 70 capability catalog modules.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
     inputSchema: z.object({ filter: z.string().max(120).optional() })
   }, async ({ filter }) => {
     try { return result(await deps.moduleRegistry.list(filter)); } catch (error) { return errorResult(error); }
   });
 
-  registerCraftrigTool('list_skills', {
-    description: 'List locally available Agent Skills with their descriptions and paths.',
-    annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-    inputSchema: z.object({})
+  registerCraftrigNoArgTool('list_skills', {
+    description: 'List local Agent Skills with descriptions and paths.',
+    annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false }
   }, async () => {
     try { return result(await deps.skillRegistry.list()); } catch (error) { return errorResult(error); }
   });

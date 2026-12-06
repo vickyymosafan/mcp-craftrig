@@ -10,6 +10,8 @@ import type {
   DevServerPort,
   FileFingerprinterPort,
   GitChangesReaderPort,
+  ResponsiveInspectionReport,
+  VisualA11yAuditReport,
   WorkingTreeChanges
 } from '../../domain/ports.js';
 import type { WorkspaceGuard } from '../../infrastructure/security/workspace-guard.js';
@@ -43,6 +45,9 @@ export const interviewModes = ['quick', 'standard', 'deep'] as const;
 export const blueprintPresets = ['portfolio', 'landing', 'ecommerce', 'saas-dashboard', '3d-showroom', 'fullstack-app'] as const;
 export const autonomyModes = ['full-auto', 'phase-gate'] as const;
 export const captureModes = ['failures-only', 'all'] as const;
+export const detailLevels = ['compact', 'full'] as const;
+export type DetailLevel = (typeof detailLevels)[number];
+
 export const ownedPathSchema = z.string().min(1).max(500);
 export const viewportSchema = z.object({
   name: z.string().min(1),
@@ -68,6 +73,66 @@ export const handoffSchema = z.object({
 
 export const FINAL_OUTPUT_REQUIREMENT =
   'MANDATORY: (1) Report fileSyncAudit (verified files on disk + warn NOT to click Overwrite on stale/unsaved editor tabs; close with Don\'t Save or run File: Revert File) and (2) Include conventionalCommit.fullMessage (Conventional Commits 1.0.0) in your final output. Do NOT run git push without explicit user authorization.';
+
+export function formatResponsiveReportForWire(report: ResponsiveInspectionReport, detailLevel: DetailLevel) {
+  if (detailLevel === 'full') return report;
+  const passedCasesSummary = report.results
+    .filter(item => item.passed)
+    .map(item => `${item.route}@${item.viewport.name}`);
+  const failedResults = report.results.filter(item => !item.passed);
+  return {
+    runId: report.runId,
+    baseUrl: report.baseUrl,
+    startedAt: report.startedAt,
+    finishedAt: report.finishedAt,
+    routeCount: report.routeCount,
+    viewportCount: report.viewportCount,
+    totalCases: report.totalCases,
+    passedCases: report.passedCases,
+    failedCases: report.failedCases,
+    overallStatus: report.overallStatus,
+    reportPath: report.reportPath,
+    detailLevel: 'compact' as const,
+    passedCasesSummary,
+    failedResults
+  };
+}
+
+export function formatVisualA11yReportForWire(report: VisualA11yAuditReport, detailLevel: DetailLevel) {
+  if (detailLevel === 'full') return report;
+  const passedCasesSummary = report.results
+    .filter(item => item.passed)
+    .map(item => `${item.route}[${item.colorScheme}]@${item.viewport.name}`);
+  const failedResults = report.results.filter(item => !item.passed);
+  const incompleteContrastCases = report.results
+    .filter(item => item.passed && item.incompleteContrast.length > 0)
+    .map(item => ({
+      route: item.route,
+      colorScheme: item.colorScheme,
+      viewport: item.viewport.name,
+      incompleteContrast: item.incompleteContrast
+    }));
+  return {
+    runId: report.runId,
+    baseUrl: report.baseUrl,
+    startedAt: report.startedAt,
+    finishedAt: report.finishedAt,
+    testedColorSchemes: report.testedColorSchemes,
+    totalCases: report.totalCases,
+    passedCases: report.passedCases,
+    failedCases: report.failedCases,
+    totalContrastViolations: report.totalContrastViolations,
+    totalAxeViolations: report.totalAxeViolations,
+    totalIncompleteContrast: report.totalIncompleteContrast,
+    themeToggleCheck: report.themeToggleCheck,
+    overallStatus: report.overallStatus,
+    reportPath: report.reportPath,
+    detailLevel: 'compact' as const,
+    passedCasesSummary,
+    failedResults,
+    ...(incompleteContrastCases.length > 0 ? { incompleteContrastCases } : {})
+  };
+}
 
 export async function emitProgress(ctx: unknown, progress: number, total: number, message: string): Promise<void> {
   const mcpReq = (ctx as { mcpReq?: { _meta?: { progressToken?: string | number }; notify?: (payload: unknown) => Promise<void> } } | undefined)?.mcpReq;
@@ -162,6 +227,11 @@ export interface ToolRegistrationConfig<T extends z.ZodTypeAny> {
   annotations?: { readOnlyHint?: boolean; idempotentHint?: boolean; destructiveHint?: boolean };
 }
 
+export interface NoArgToolRegistrationConfig {
+  description: string;
+  annotations?: { readOnlyHint?: boolean; idempotentHint?: boolean; destructiveHint?: boolean };
+}
+
 export interface McpRegistrationContext {
   server: McpServer;
   deps: McpServerDependencies;
@@ -185,6 +255,11 @@ export interface McpRegistrationContext {
     shortName: string,
     config: ToolRegistrationConfig<T>,
     handler: (input: z.infer<T>, ctx?: unknown) => Promise<any>
+  ) => void;
+  registerCraftrigNoArgTool: (
+    shortName: string,
+    config: NoArgToolRegistrationConfig,
+    handler: (ctx?: unknown) => Promise<any>
   ) => void;
   registerLocalhostTool: <T extends z.ZodTypeAny>(
     shortName: string,
@@ -217,12 +292,8 @@ export function createMcpRegistrationContext(
   const buildToolFinalBundle: McpRegistrationContext['buildToolFinalBundle'] = async options => {
     const workingTree = await readWorkingTreeOnce();
     if (options.planId) {
-      const conventionalCommit = await deps.taskService.buildConventionalCommit(options.planId, {
-        preloadedWorkingTree: workingTree
-      });
-      const fileSyncAudit = await deps.taskService.buildFinalFileSyncAudit(
+      const { conventionalCommit, fileSyncAudit } = await deps.taskService.buildPlanFinalArtifacts(
         options.planId,
-        conventionalCommit.changedFiles,
         workingTree
       );
       return { conventionalCommit, fileSyncAudit, finalOutputRequirement: FINAL_OUTPUT_REQUIREMENT };
@@ -264,6 +335,11 @@ export function createMcpRegistrationContext(
     readWorkingTreeOnce,
     buildToolFinalBundle,
     registerCraftrigTool: (shortName, config, handler) => registerTool(`craftrig_${shortName}`, config, handler),
+    registerCraftrigNoArgTool: (shortName, config, handler) => {
+      const fullName = `craftrig_${shortName}`;
+      registeredToolNames.add(fullName);
+      server.registerTool(fullName, config, handler as any);
+    },
     registerLocalhostTool: (shortName, config, handler) => registerTool(`localhost_${shortName}`, config, handler)
   };
 }

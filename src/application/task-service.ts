@@ -9,7 +9,8 @@ import type {
   StateRepository,
   GitChangesReaderPort,
   WorkingTreeChanges,
-  FileFingerprinterPort
+  FileFingerprinterPort,
+  PlanStateSlice
 } from '../domain/ports.js';
 import type { ConventionalCommitArtifact } from '../domain/conventional-commit.js';
 import type {
@@ -46,8 +47,8 @@ import {
 } from './file-lock-manager.js';
 import {
   buildInitialCheckpoints,
-  computePlanInsightsFromState,
-  computeRequirementTraceabilityFromState,
+  computePlanInsightsFromSlice,
+  computeRequirementTraceabilityFromSlice,
   evaluateGateChecks,
   validateVisualOrA11yCheckpointEvidence
 } from './plan-analytics.js';
@@ -105,23 +106,43 @@ export class TaskService {
     return bp;
   }
 
-  async getPlan(planId: string): Promise<{ plan: ExecutionPlan; tasks: TaskNode[]; checkpoints: QualityCheckpoint[] }> {
+  private async loadPlanSlice(planId: string): Promise<PlanStateSlice & { plan: ExecutionPlan }> {
+    if (this.repository.readPlanSlice) {
+      const slice = await this.repository.readPlanSlice(planId);
+      if (!slice.plan) throw new NotFoundError('Plan', planId);
+      return { ...slice, plan: slice.plan };
+    }
     const state = await this.repository.read();
     const plan = state.plans[planId];
     if (!plan) throw new NotFoundError('Plan', planId);
     return {
       plan,
       tasks: plan.taskIds.map(id => state.tasks[id]).filter((task): task is TaskNode => Boolean(task)),
-      checkpoints: plan.checkpointIds.map(id => state.checkpoints[`${plan.id}:${id}`]).filter((item): item is QualityCheckpoint => Boolean(item))
+      checkpoints: plan.checkpointIds
+        .map(id => state.checkpoints[`${plan.id}:${id}`])
+        .filter((item): item is QualityCheckpoint => Boolean(item)),
+      evidence: Object.values(state.evidence)
+        .filter(item => item.planId === planId)
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt)),
+      fileLocks: Object.values(state.fileLocks ?? {})
+        .filter(lock => lock.planId === planId)
+        .sort((a, b) => a.path.localeCompare(b.path)),
+      blueprint: plan.blueprintId ? (state.blueprints?.[plan.blueprintId] ?? null) : null
     };
   }
 
+  async getPlanChecklistBundle(planId: string): Promise<PlanStateSlice & { plan: ExecutionPlan }> {
+    return this.loadPlanSlice(planId);
+  }
+
+  async getPlan(planId: string): Promise<{ plan: ExecutionPlan; tasks: TaskNode[]; checkpoints: QualityCheckpoint[] }> {
+    const { plan, tasks, checkpoints } = await this.loadPlanSlice(planId);
+    return { plan, tasks, checkpoints };
+  }
+
   async getEvidenceForPlan(planId: string): Promise<EvidenceRecord[]> {
-    const state = await this.repository.read();
-    if (!state.plans[planId]) throw new NotFoundError('Plan', planId);
-    return Object.values(state.evidence)
-      .filter(item => item.planId === planId)
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    const { evidence } = await this.loadPlanSlice(planId);
+    return evidence;
   }
 
   async getReadyTasks(planId: string): Promise<TaskNode[]> {
@@ -147,8 +168,8 @@ export class TaskService {
   }
 
   async getPlanInsights(planId: string): Promise<PlanInsights> {
-    const state = await this.repository.read();
-    return computePlanInsightsFromState(state, planId);
+    const { plan, tasks, fileLocks } = await this.loadPlanSlice(planId);
+    return computePlanInsightsFromSlice(plan, tasks, fileLocks);
   }
 
   async claimTask(taskId: string, agentId: string, ownedPaths?: readonly string[], leaseTimeoutMs?: number): Promise<TaskNode> {
@@ -266,14 +287,17 @@ export class TaskService {
 
   async heartbeatTask(taskId: string, agentId: string, extendMs = 15 * 60 * 1000): Promise<TaskNode> {
     if (!agentId.trim()) throw new ValidationError('agentId must not be empty.');
+    const timestamp = now();
+    const leaseExpiresAt = new Date(Date.now() + extendMs).toISOString();
+    if (this.repository.updateTaskLeaseDirect) {
+      return this.repository.updateTaskLeaseDirect(taskId, agentId, timestamp, leaseExpiresAt, extendMs);
+    }
     return this.repository.transact(state => {
       const task = state.tasks[taskId];
       if (!task) throw new NotFoundError('Task', taskId);
       if (task.status !== 'in_progress') throw new ConflictError(`Task must be in_progress to heartbeat. Current: ${task.status}`);
       if (task.claimedBy !== agentId) throw new ConflictError(`Task is claimed by "${task.claimedBy ?? 'unassigned'}", not "${agentId}".`);
 
-      const timestamp = now();
-      const leaseExpiresAt = new Date(Date.now() + extendMs).toISOString();
       const updated: TaskNode = { ...task, updatedAt: timestamp, leaseExpiresAt, leaseTimeoutMs: extendMs };
       state.tasks[taskId] = updated;
 
@@ -469,6 +493,11 @@ export class TaskService {
     if (!input.path?.trim() && !input.uri?.trim()) {
       throw new ValidationError('Evidence must reference a workspace artifact path or reproducible URI.');
     }
+    const id = randomUUID();
+    const createdAt = now();
+    if (this.repository.insertEvidenceDirect) {
+      return this.repository.insertEvidenceDirect(input, id, createdAt);
+    }
     return this.repository.transact(state => {
       let planId = input.planId;
       if (planId && !state.plans[planId]) throw new NotFoundError('Plan', planId);
@@ -478,7 +507,7 @@ export class TaskService {
         if (planId && planId !== task.planId) throw new ValidationError('Evidence planId does not match the task plan.');
         planId = task.planId;
       }
-      const record: EvidenceRecord = { ...input, planId, id: randomUUID(), createdAt: now() };
+      const record: EvidenceRecord = { ...input, planId, id, createdAt };
       state.evidence[record.id] = record;
       return record;
     });
@@ -510,16 +539,40 @@ export class TaskService {
   }
 
   async buildConventionalCommit(planId: string, overrides: CommitOverrides = {}): Promise<ConventionalCommitArtifact> {
-    const state = await this.repository.read();
-    const plan = state.plans[planId];
-    if (!plan) throw new NotFoundError('Plan', planId);
-    const snapshot = {
-      plan,
-      tasks: plan.taskIds.map(id => state.tasks[id]).filter((t): t is TaskNode => Boolean(t)),
-      checkpoints: plan.checkpointIds.map(id => state.checkpoints[`${plan.id}:${id}`]).filter((c): c is QualityCheckpoint => Boolean(c))
-    };
-    const traceability = computeRequirementTraceabilityFromState(state, planId);
-    return buildPlanConventionalCommit(snapshot, traceability, this.gitChangesReader, overrides);
+    const { plan, tasks, checkpoints, blueprint } = await this.loadPlanSlice(planId);
+    const traceability = computeRequirementTraceabilityFromSlice(tasks, blueprint);
+    return buildPlanConventionalCommit({ plan, tasks, checkpoints }, traceability, this.gitChangesReader, overrides);
+  }
+
+  async buildPlanFinalArtifacts(
+    planId: string,
+    preloadedWorkingTree?: WorkingTreeChanges
+  ): Promise<{ conventionalCommit: ConventionalCommitArtifact; fileSyncAudit: FinalFileSyncAudit }> {
+    const { plan, tasks, checkpoints, fileLocks, blueprint } = await this.loadPlanSlice(planId);
+    const traceability = computeRequirementTraceabilityFromSlice(tasks, blueprint);
+    const workingTree = preloadedWorkingTree
+      ?? (this.gitChangesReader
+        ? await this.gitChangesReader.readWorkingTreeChanges().catch(() => ({ isGitRepo: false, changedFiles: [], entries: [] }))
+        : { isGitRepo: false, changedFiles: [], entries: [] });
+
+    const conventionalCommit = await buildPlanConventionalCommit(
+      { plan, tasks, checkpoints },
+      traceability,
+      this.gitChangesReader,
+      { preloadedWorkingTree: workingTree }
+    );
+    const candidatePaths: string[] = [...conventionalCommit.changedFiles];
+    for (const task of tasks) {
+      if (task.handoff?.changedFiles?.length) candidatePaths.push(...task.handoff.changedFiles);
+      if (task.ownedPaths?.length) candidatePaths.push(...task.ownedPaths);
+    }
+    const fileSyncAudit = await buildFinalFileSyncAudit({
+      candidatePaths,
+      activeLocks: fileLocks,
+      preloadedWorkingTree: workingTree,
+      ...(this.fileFingerprinter ? { fileFingerprinter: this.fileFingerprinter } : {})
+    });
+    return { conventionalCommit, fileSyncAudit };
   }
 
   async buildFinalFileSyncAudit(
@@ -527,21 +580,18 @@ export class TaskService {
     extraPaths: readonly string[] = [],
     preloadedWorkingTree?: WorkingTreeChanges
   ): Promise<FinalFileSyncAudit> {
-    const state = await this.repository.read();
     const candidatePaths: string[] = [...extraPaths];
     let activeLocks: FileLockRecord[];
 
     if (planId) {
-      const plan = state.plans[planId];
-      if (!plan) throw new NotFoundError('Plan', planId);
-      for (const taskId of plan.taskIds) {
-        const task = state.tasks[taskId];
-        if (!task) continue;
+      const { tasks, fileLocks } = await this.loadPlanSlice(planId);
+      for (const task of tasks) {
         if (task.handoff?.changedFiles?.length) candidatePaths.push(...task.handoff.changedFiles);
         if (task.ownedPaths?.length) candidatePaths.push(...task.ownedPaths);
       }
-      activeLocks = Object.values(state.fileLocks ?? {}).filter(l => l.planId === planId);
+      activeLocks = fileLocks;
     } else {
+      const state = await this.repository.read();
       activeLocks = Object.values(state.fileLocks ?? {});
     }
 
@@ -563,22 +613,14 @@ export class TaskService {
     fileSyncAudit?: FinalFileSyncAudit;
     finalOutputRequirement?: string;
   }> {
-    const state = await this.repository.read();
-    const plan = state.plans[planId];
-    if (!plan) throw new NotFoundError('Plan', planId);
-
-    const tasks = plan.taskIds.map(id => state.tasks[id]).filter((task): task is TaskNode => Boolean(task));
-    const checkpoints = plan.checkpointIds
-      .map(id => state.checkpoints[`${plan.id}:${id}`])
-      .filter((item): item is QualityCheckpoint => Boolean(item));
-    const evidence = Object.values(state.evidence).filter(item => item.planId === planId);
+    const { plan, tasks, checkpoints, evidence, fileLocks, blueprint } = await this.loadPlanSlice(planId);
 
     const check = evaluateGateChecks(tasks, checkpoints, evidence);
     if (check.incomplete) {
       return { status: 'blocked', missing: check.missing, failed: check.failed, checkpoints };
     }
 
-    const traceability = computeRequirementTraceabilityFromState(state, planId);
+    const traceability = computeRequirementTraceabilityFromSlice(tasks, blueprint);
     const workingTree = this.gitChangesReader
       ? await this.gitChangesReader.readWorkingTreeChanges().catch(() => ({ isGitRepo: false, changedFiles: [], entries: [] }))
       : { isGitRepo: false, changedFiles: [], entries: [] };
@@ -595,10 +637,9 @@ export class TaskService {
       if (task.handoff?.changedFiles?.length) candidatePaths.push(...task.handoff.changedFiles);
       if (task.ownedPaths?.length) candidatePaths.push(...task.ownedPaths);
     }
-    const activeLocks = Object.values(state.fileLocks ?? {}).filter(l => l.planId === planId);
     const fileSyncAudit = await buildFinalFileSyncAudit({
       candidatePaths,
-      activeLocks,
+      activeLocks: fileLocks,
       preloadedWorkingTree: workingTree,
       ...(this.fileFingerprinter ? { fileFingerprinter: this.fileFingerprinter } : {})
     });
@@ -803,8 +844,8 @@ export class TaskService {
   }
 
   async getRequirementTraceability(planId: string): Promise<RequirementTraceabilityEntry[]> {
-    const state = await this.repository.read();
-    return computeRequirementTraceabilityFromState(state, planId);
+    const { tasks, blueprint } = await this.loadPlanSlice(planId);
+    return computeRequirementTraceabilityFromSlice(tasks, blueprint);
   }
 
   async getProtectedEvidencePaths(): Promise<Set<string>> {
