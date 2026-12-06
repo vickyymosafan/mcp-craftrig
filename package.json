@@ -1,6 +1,6 @@
 {
   "name": "craftrig",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "private": true,
   "description": "Autonomous multi-agent orchestration, DAG critical-path scheduling, exclusive file locking, and localhost browser QA MCP server.",
   "author": "vickymosafan",

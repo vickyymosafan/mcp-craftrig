@@ -1,5 +1,6 @@
 import path from 'node:path';
 import * as z from 'zod/v4';
+import { computeBrowserRegressionDiff, flattenBrowserCaseIssues } from '../../application/regression-diff.js';
 import { waitForLocalUrl } from '../../infrastructure/runtime/localhost-readiness.js';
 import { enforceEvidenceQuota, shouldRunPeriodicQuota } from '../../infrastructure/persistence/evidence-store.js';
 import { toInteractionActions, toVisualA11yAuditInput } from './input-normalizers.js';
@@ -119,6 +120,20 @@ export function registerLocalhostTools(ctx: McpRegistrationContext): void {
         captureScreenshots: input.captureScreenshots
       });
       await emitProgress(toolCtx, 2, 2, `Responsive inspection complete: ${report.passedCases}/${report.totalCases} passed (${report.overallStatus}).`);
+      const previousEvidence = input.planId
+        ? await deps.taskService.getEvidenceForPlan(input.planId).catch(() => [])
+        : [];
+      const lcpVals = report.results.map(r => r.cwvMetrics?.lcpMs).filter((v): v is number => typeof v === 'number');
+      const clsVals = report.results.map(r => r.cwvMetrics?.clsScore).filter((v): v is number => typeof v === 'number');
+      const maxLcpMs = lcpVals.length > 0 ? Math.max(...lcpVals) : null;
+      const maxClsScore = clsVals.length > 0 ? Math.max(...clsVals) : null;
+      const totalHydrationWarnings = report.results.reduce((s, r) => s + (r.hydrationWarnings?.length ?? 0), 0);
+      const regressionDiff = input.planId
+        ? computeBrowserRegressionDiff(previousEvidence, 'responsive', flattenBrowserCaseIssues(report.results), {
+            maxLcpMs,
+            maxClsScore
+          })
+        : undefined;
       const evidence = await deps.taskService.recordEvidence({
         planId: input.planId ?? null,
         taskId: input.taskId ?? null,
@@ -128,10 +143,14 @@ export function registerLocalhostTools(ctx: McpRegistrationContext): void {
         path: path.relative(deps.workspaceRoot, report.reportPath),
         uri: null,
         metadata: {
+          auditType: 'responsive',
           runId: report.runId,
           overallStatus: report.overallStatus,
           passedCases: report.passedCases,
           failedCases: report.failedCases,
+          maxLcpMs,
+          maxClsScore,
+          totalHydrationWarnings,
           results: report.results.map(item => ({
             route: item.route,
             viewport: item.viewport.name,
@@ -160,6 +179,7 @@ export function registerLocalhostTools(ctx: McpRegistrationContext): void {
       return result({
         ...formatResponsiveReportForWire(report, input.detailLevel ?? 'compact'),
         evidenceId: evidence.id,
+        ...(regressionDiff ? { regressionDiff } : {}),
         ...(finalBundle ?? {}),
         nextAction: report.overallStatus === 'pass'
           ? 'Record responsive checkpoint as PASS with this evidence ID, then continue to layout inspection.'
@@ -254,12 +274,21 @@ export function registerLocalhostTools(ctx: McpRegistrationContext): void {
         timeoutMs: input.timeoutMs
       }));
       await emitProgress(toolCtx, 2, 2, `Visual & A11y audit complete: ${report.passedCases}/${report.totalCases} passed (${report.overallStatus}).`);
+      const previousEvidence = input.planId
+        ? await deps.taskService.getEvidenceForPlan(input.planId).catch(() => [])
+        : [];
+      const regressionDiff = input.planId
+        ? computeBrowserRegressionDiff(previousEvidence, 'visual-a11y', flattenBrowserCaseIssues(report.results), {
+            maxLcpMs: report.maxLcpMs ?? null,
+            maxClsScore: report.maxClsScore ?? null
+          })
+        : undefined;
       const evidence = await deps.taskService.recordEvidence({
         planId: input.planId ?? null,
         taskId: input.taskId ?? null,
         kind: 'browser-report',
         title: `Visual & A11y audit: ${report.runId}`,
-        description: `${report.passedCases}/${report.totalCases} cases passed across [${report.testedColorSchemes.join(', ')}]. Contrast violations: ${report.totalContrastViolations}, axe violations: ${report.totalAxeViolations}, incomplete contrast: ${report.totalIncompleteContrast}.`,
+        description: `${report.passedCases}/${report.totalCases} cases passed across [${report.testedColorSchemes.join(', ')}]. Contrast violations: ${report.totalContrastViolations}, axe violations: ${report.totalAxeViolations}, keyboard focus issues: ${report.totalKeyboardFocusIssues ?? 0}, hydration warnings: ${report.totalHydrationWarnings ?? 0}, max LCP: ${report.maxLcpMs ?? 'n/a'}ms, max CLS: ${report.maxClsScore ?? 'n/a'}.`,
         path: path.relative(deps.workspaceRoot, report.reportPath),
         uri: null,
         metadata: {
@@ -271,6 +300,10 @@ export function registerLocalhostTools(ctx: McpRegistrationContext): void {
           totalContrastViolations: report.totalContrastViolations,
           totalAxeViolations: report.totalAxeViolations,
           totalIncompleteContrast: report.totalIncompleteContrast,
+          maxLcpMs: report.maxLcpMs ?? null,
+          maxClsScore: report.maxClsScore ?? null,
+          totalKeyboardFocusIssues: report.totalKeyboardFocusIssues ?? 0,
+          totalHydrationWarnings: report.totalHydrationWarnings ?? 0,
           themeToggleCheck: report.themeToggleCheck,
           results: report.results.map(item => ({
             route: item.route,
@@ -301,6 +334,7 @@ export function registerLocalhostTools(ctx: McpRegistrationContext): void {
       return result({
         ...formatVisualA11yReportForWire(report, input.detailLevel ?? 'compact'),
         evidenceId: evidence.id,
+        ...(regressionDiff ? { regressionDiff } : {}),
         ...(finalBundle ?? {}),
         nextAction: report.overallStatus === 'pass'
           ? 'Review any incompleteContrast items over gradients/canvases, then use this evidence ID for typography-color and accessibility checkpoints.'

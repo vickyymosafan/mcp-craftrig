@@ -79,6 +79,7 @@ export interface GitChangesReaderPort {
 
 export interface FileFingerprinterPort {
   capture(relativePath: string): Promise<FileFingerprint>;
+  readTextForSecretScan?(relativePath: string, maxBytes?: number): Promise<string | null>;
 }
 
 export interface BlueprintArtifactWriterPort {
@@ -171,6 +172,20 @@ export interface PolarityMismatchIssue {
   detail: string;
 }
 
+export interface CoreWebVitalsMetrics {
+  lcpMs: number | null;
+  clsScore: number | null;
+  ttfbMs: number | null;
+  longTaskCount: number;
+  maxLongTaskMs: number;
+}
+
+export interface KeyboardFocusIssue {
+  selector: string;
+  kind: 'keyboard-trap' | 'missing-focus-ring' | 'focus-obscured';
+  detail: string;
+}
+
 export interface VisualA11yCaseResult {
   route: string;
   colorScheme: ColorSchemeMode;
@@ -186,6 +201,11 @@ export interface VisualA11yCaseResult {
   reducedMotionHiddenCount: number;
   fontErrors: string[];
   clsScore: number | null;
+  lcpMs?: number | null | undefined;
+  ttfbMs?: number | null | undefined;
+  longTaskCount?: number | undefined;
+  keyboardFocusIssues?: KeyboardFocusIssue[] | undefined;
+  hydrationWarnings?: string[] | undefined;
   ariaSnapshotPath: string;
   screenshotPath: string | null;
   screenshotBytes?: number | undefined;
@@ -225,6 +245,10 @@ export interface VisualA11yAuditReport {
   totalContrastViolations: number;
   totalAxeViolations: number;
   totalIncompleteContrast: number;
+  maxLcpMs?: number | null | undefined;
+  maxClsScore?: number | null | undefined;
+  totalKeyboardFocusIssues?: number | undefined;
+  totalHydrationWarnings?: number | undefined;
   themeToggleCheck: ThemeToggleVerification | null;
   overallStatus: 'pass' | 'fail';
   results: VisualA11yCaseResult[];
@@ -260,6 +284,8 @@ export interface ResponsiveViewportResult {
   overflowElements: Array<{ selector: string; scrollWidth: number; clientWidth: number }>;
   outOfBoundsElements: Array<{ selector: string; left: number; right: number; width: number }>;
   consoleErrors: string[];
+  hydrationWarnings?: string[] | undefined;
+  cwvMetrics?: CoreWebVitalsMetrics | null | undefined;
   pageErrors: string[];
   failedRequests: string[];
   httpErrors: Array<{ status: number; url: string }>;
@@ -318,6 +344,8 @@ export interface InteractionScenarioReport {
   finishedAt: string;
   steps: Array<{ action: string; selector: string; status: 'pass' | 'fail' | 'skipped'; error?: string }>;
   consoleErrors: string[];
+  hydrationWarnings?: string[] | undefined;
+  cwvMetrics?: CoreWebVitalsMetrics | null | undefined;
   pageErrors: string[];
   failedRequests: string[];
   httpErrors: Array<{ status: number; url: string }>;

@@ -221,14 +221,18 @@ test('MCP server exposes claim_ready_batch, heartbeat_task, and resource templat
 
     // Verify tool annotations
     assert.deepEqual(registeredTools['craftrig_get_ready_tasks'].annotations, {
+      title: 'Get Ready Tasks',
       readOnlyHint: true,
       idempotentHint: true,
-      destructiveHint: false
+      destructiveHint: false,
+      openWorldHint: false
     });
     assert.deepEqual(registeredTools['craftrig_reopen_task'].annotations, {
+      title: 'Reopen Task',
       readOnlyHint: false,
       idempotentHint: false,
-      destructiveHint: true
+      destructiveHint: true,
+      openWorldHint: false
     });
 
     // Test ensure_dev_server tool handler

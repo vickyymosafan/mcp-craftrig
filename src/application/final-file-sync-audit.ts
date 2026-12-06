@@ -6,6 +6,11 @@ import type {
   WorkingTreeChanges
 } from '../domain/ports.js';
 import { normalizeOwnedPaths, pathsOverlap } from '../domain/file-ownership.js';
+import {
+  isSensitiveSecretFilePath,
+  scanTextForSecrets,
+  type SecretLeakFinding
+} from '../domain/secret-scanner.js';
 
 export type AuditedFileStatus =
   | 'verified_on_disk'
@@ -36,6 +41,7 @@ export interface FinalFileSyncAudit {
   emptyFiles: string[];
   unmergedConflictFiles: string[];
   driftedLockFiles: string[];
+  secretLeaks: SecretLeakFinding[];
   files: AuditedFileEntry[];
   editorSyncGuidance: string;
 }
@@ -122,6 +128,7 @@ export async function buildFinalFileSyncAudit(options: {
   const emptyFiles: string[] = [];
   const unmergedConflictFiles: string[] = [];
   const driftedLockFiles: string[] = [];
+  const secretLeaks: SecretLeakFinding[] = [];
 
   const fingerprints = options.fileFingerprinter
     ? await mapBounded(normalizedPaths, FINGERPRINT_CONCURRENCY, relPath =>
@@ -184,7 +191,37 @@ export async function buildFinalFileSyncAudit(options: {
     });
   }
 
-  const issuesCount = missingOnDiskFiles.length + emptyFiles.length + unmergedConflictFiles.length + driftedLockFiles.length;
+  // Zero-trust pre-commit secret & sensitive-file scan on existing changed files
+  const filesToScan = files.filter(f => f.exists && f.sizeBytes > 0);
+  for (const entry of filesToScan) {
+    if (isSensitiveSecretFilePath(entry.path)) {
+      secretLeaks.push({
+        path: entry.path,
+        ruleId: 'sensitive-secret-file',
+        line: 0,
+        redactedMatch: entry.path,
+        severity: 'critical'
+      });
+    }
+  }
+  if (options.fileFingerprinter?.readTextForSecretScan && filesToScan.length > 0) {
+    const scanResults = await mapBounded(filesToScan, FINGERPRINT_CONCURRENCY, async entry => {
+      const text = await options.fileFingerprinter!.readTextForSecretScan!(entry.path).catch(() => null);
+      return text ? scanTextForSecrets(entry.path, text) : [];
+    });
+    for (const batch of scanResults) {
+      for (const leak of batch) {
+        secretLeaks.push(leak);
+      }
+    }
+  }
+
+  const issuesCount =
+    missingOnDiskFiles.length +
+    emptyFiles.length +
+    unmergedConflictFiles.length +
+    driftedLockFiles.length +
+    secretLeaks.length;
   const verifiedCount = files.filter(f => f.status === 'verified_on_disk').length;
   const staleTabRisk: 'none' | 'advisory' | 'critical' =
     issuesCount > 0
@@ -194,7 +231,11 @@ export async function buildFinalFileSyncAudit(options: {
         : 'none';
 
   let editorSyncGuidance: string;
-  if (issuesCount > 0) {
+  if (secretLeaks.length > 0) {
+    const leakedFiles = [...new Set(secretLeaks.map(s => s.path))].slice(0, 5).join(', ');
+    editorSyncGuidance =
+      `CRITICAL SECURITY BLOCK: Detected ${secretLeaks.length} potential secret/credential leak(s) in [${leakedFiles}]. Move secrets to untracked .env / secret manager before committing. Also do NOT click Overwrite on stale editor tabs.`;
+  } else if (issuesCount > 0) {
     editorSyncGuidance =
       `CRITICAL: Detected ${issuesCount} file-sync issue(s) (missing: ${missingOnDiskFiles.length}, empty: ${emptyFiles.length}, unmerged: ${unmergedConflictFiles.length}, drifted locks: ${driftedLockFiles.length}). Inspect before saving and NEVER click Overwrite on stale editor tabs.`;
   } else if (staleEditorTabFiles.length > 0) {
@@ -218,6 +259,7 @@ export async function buildFinalFileSyncAudit(options: {
     emptyFiles,
     unmergedConflictFiles,
     driftedLockFiles,
+    secretLeaks,
     files,
     editorSyncGuidance
   };

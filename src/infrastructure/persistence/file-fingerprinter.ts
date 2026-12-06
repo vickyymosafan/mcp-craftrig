@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readFile, stat } from 'node:fs/promises';
+import { open, readFile, stat } from 'node:fs/promises';
 import type { FileFingerprint } from '../../domain/models.js';
 import type { FileFingerprinterPort } from '../../domain/ports.js';
 import type { WorkspaceGuard } from '../security/workspace-guard.js';
@@ -87,6 +87,28 @@ export class WorkspaceFileFingerprinter implements FileFingerprinterPort {
         return { exists: false, sha256: null, size: 0, mtimeMs: null, capturedAt };
       }
       throw error;
+    }
+  }
+
+  async readTextForSecretScan(relativePath: string, maxBytes = 262_144): Promise<string | null> {
+    const resolved = this.guard.resolveInsideWorkspace(relativePath);
+    try {
+      const info = await stat(resolved);
+      if (!info.isFile() || info.size === 0) return null;
+      const bytesToRead = Math.min(info.size, maxBytes);
+      const handle = await open(resolved, 'r');
+      try {
+        const buffer = Buffer.allocUnsafe(bytesToRead);
+        const { bytesRead } = await handle.read(buffer, 0, bytesToRead, 0);
+        const slice = buffer.subarray(0, bytesRead);
+        // Skip binary files containing null bytes
+        if (slice.includes(0)) return null;
+        return slice.toString('utf8');
+      } finally {
+        await handle.close();
+      }
+    } catch {
+      return null;
     }
   }
 }

@@ -321,18 +321,6 @@ export function evaluateDomVisualA11y(params: {
     }
   }
 
-  let clsScore: number | null = null;
-  try {
-    const shifts = performance.getEntriesByType('layout-shift') as Array<{ value?: number; hadRecentInput?: boolean }>;
-    if (shifts.length > 0) {
-      clsScore = Math.round(
-        shifts.filter(s => !s.hadRecentInput).reduce((acc, s) => acc + (s.value ?? 0), 0) * 10000
-      ) / 10000;
-    }
-  } catch {
-    clsScore = null;
-  }
-
   return {
     contrastIssues,
     typographyIssues,
@@ -340,7 +328,7 @@ export function evaluateDomVisualA11y(params: {
     occlusionIssues,
     polarityIssues,
     fontErrors: [...new Set(fontErrors)],
-    clsScore
+    clsScore: null
   };
 }
 

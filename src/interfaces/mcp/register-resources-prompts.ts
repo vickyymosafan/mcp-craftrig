@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { readFile, stat } from 'node:fs/promises';
-import { ResourceTemplate } from '@modelcontextprotocol/server';
+import { completable, ResourceTemplate } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
 import { autonomyModes, interviewModes, type McpRegistrationContext } from './mcp-context.js';
 
@@ -50,11 +50,15 @@ export function registerResourcesAndPrompts(ctx: McpRegistrationContext): void {
     name: string,
     templatePattern: string,
     meta: { title: string; description: string; mimeType: string },
-    handler: (uri: URL, params: Record<string, string>) => Promise<any>
+    handler: (uri: URL, params: Record<string, string>) => Promise<any>,
+    complete?: Record<string, (value: string) => string[] | Promise<string[]>>
   ) => {
     server.registerResource(
       `${name}-craftrig`,
-      new ResourceTemplate(`craftrig://${templatePattern}`, { list: undefined }),
+      new ResourceTemplate(`craftrig://${templatePattern}`, {
+        list: undefined,
+        ...(complete ? { complete } : {})
+      }),
       meta,
       (uri, params) => handler(uri, params as Record<string, string>)
     );
@@ -159,6 +163,13 @@ export function registerResourcesAndPrompts(ctx: McpRegistrationContext): void {
         return { contents: [{ uri: uri.href, mimeType: 'text/markdown', text: `# Skill not found: ${skillId}` }] };
       }
       return { contents: [{ uri: uri.href, mimeType: 'text/markdown', text: found.content }] };
+    },
+    {
+      skillId: async value => {
+        const skills = await deps.skillRegistry.list();
+        const needle = value.toLowerCase();
+        return skills.map(s => s.name).filter(name => name.toLowerCase().includes(needle));
+      }
     }
   );
 
@@ -182,8 +193,14 @@ export function registerResourcesAndPrompts(ctx: McpRegistrationContext): void {
     argsSchema: z.object({
       input: z.string().min(5).describe('User project idea OR full Markdown blueprint.'),
       hasBlueprint: z.boolean().default(false),
-      interviewMode: z.enum(interviewModes).default('deep'),
-      autonomyMode: z.enum(autonomyModes).default('full-auto')
+      interviewMode: completable(z.enum(interviewModes).default('deep'), value => {
+        const needle = (value ?? '').toLowerCase();
+        return interviewModes.filter(mode => mode.startsWith(needle));
+      }),
+      autonomyMode: completable(z.enum(autonomyModes).default('full-auto'), value => {
+        const needle = (value ?? '').toLowerCase();
+        return autonomyModes.filter(mode => mode.startsWith(needle));
+      })
     })
   }, ({ input, hasBlueprint, interviewMode, autonomyMode }) => ({
     messages: [{

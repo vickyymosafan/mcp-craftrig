@@ -124,6 +124,10 @@ export function formatVisualA11yReportForWire(report: VisualA11yAuditReport, det
     totalContrastViolations: report.totalContrastViolations,
     totalAxeViolations: report.totalAxeViolations,
     totalIncompleteContrast: report.totalIncompleteContrast,
+    maxLcpMs: report.maxLcpMs ?? null,
+    maxClsScore: report.maxClsScore ?? null,
+    totalKeyboardFocusIssues: report.totalKeyboardFocusIssues ?? 0,
+    totalHydrationWarnings: report.totalHydrationWarnings ?? 0,
     themeToggleCheck: report.themeToggleCheck,
     overallStatus: report.overallStatus,
     reportPath: report.reportPath,
@@ -172,7 +176,14 @@ export function result(value: unknown) {
   if (commitMessage || audit) {
     const sections: string[] = ['[FINAL OUTPUT REQUIREMENT — AUTO FILE-SYNC AUDIT & NO PUSH]'];
     if (audit) {
-      sections.push(`File-Sync Audit (risk=${audit.staleTabRisk}, checked=${audit.totalChecked}, issues=${audit.issuesCount}): ${audit.editorSyncGuidance}`);
+      sections.push(`File-Sync Audit (risk=${audit.staleTabRisk}, checked=${audit.totalChecked}, issues=${audit.issuesCount}, secretLeaks=${audit.secretLeaks.length}): ${audit.editorSyncGuidance}`);
+      if (audit.secretLeaks.length > 0) {
+        const leakList = audit.secretLeaks
+          .slice(0, 10)
+          .map(s => `- [${s.ruleId}] ${s.path}${s.line > 0 ? `:${s.line}` : ''} (${s.redactedMatch})`)
+          .join('\n');
+        sections.push(`CRITICAL SECRET LEAK(S) DETECTED — DO NOT COMMIT UNTIL REMOVED:\n${leakList}`);
+      }
       if (audit.staleEditorTabFiles.length > 0) {
         const fileList = audit.files
           .filter(f => audit.staleEditorTabFiles.includes(f.path))
@@ -221,15 +232,37 @@ export function errorResult(error: unknown, recoveryHint?: string) {
   return { isError: true, content };
 }
 
+export interface ToolAnnotationsConfig {
+  title?: string;
+  readOnlyHint?: boolean;
+  idempotentHint?: boolean;
+  destructiveHint?: boolean;
+  openWorldHint?: boolean;
+}
+
 export interface ToolRegistrationConfig<T extends z.ZodTypeAny> {
+  title?: string;
   description: string;
   inputSchema: T;
-  annotations?: { readOnlyHint?: boolean; idempotentHint?: boolean; destructiveHint?: boolean };
+  annotations?: ToolAnnotationsConfig;
 }
 
 export interface NoArgToolRegistrationConfig {
+  title?: string;
   description: string;
-  annotations?: { readOnlyHint?: boolean; idempotentHint?: boolean; destructiveHint?: boolean };
+  annotations?: ToolAnnotationsConfig;
+}
+
+function humanizeToolTitle(fullName: string): string {
+  const withoutPrefix = fullName.replace(/^(?:craftrig|localhost)_/, '');
+  return withoutPrefix
+    .split('_')
+    .map(part => {
+      if (part === 'a11y') return 'A11y';
+      if (part === 'dev') return 'Dev';
+      return part.charAt(0).toUpperCase() + part.slice(1);
+    })
+    .join(' ');
 }
 
 export interface McpRegistrationContext {
@@ -316,13 +349,28 @@ export function createMcpRegistrationContext(
     return { conventionalCommit, fileSyncAudit, finalOutputRequirement: FINAL_OUTPUT_REQUIREMENT };
   };
 
+  const enrichAnnotations = (fullName: string, annotations?: ToolAnnotationsConfig, explicitTitle?: string): ToolAnnotationsConfig => ({
+    title: explicitTitle ?? annotations?.title ?? humanizeToolTitle(fullName),
+    ...annotations,
+    openWorldHint: annotations?.openWorldHint ?? false
+  });
+
   const registerTool = <T extends z.ZodTypeAny>(
     fullName: string,
     config: ToolRegistrationConfig<T>,
     handler: (input: z.infer<T>, ctx?: unknown) => Promise<any>
   ) => {
     registeredToolNames.add(fullName);
-    server.registerTool(fullName, config, handler as any);
+    const enrichedAnnotations = enrichAnnotations(fullName, config.annotations, config.title);
+    server.registerTool(
+      fullName,
+      {
+        ...config,
+        title: config.title ?? enrichedAnnotations.title!,
+        annotations: enrichedAnnotations
+      },
+      handler as any
+    );
   };
 
   return {
@@ -338,7 +386,16 @@ export function createMcpRegistrationContext(
     registerCraftrigNoArgTool: (shortName, config, handler) => {
       const fullName = `craftrig_${shortName}`;
       registeredToolNames.add(fullName);
-      server.registerTool(fullName, config, handler as any);
+      const enrichedAnnotations = enrichAnnotations(fullName, config.annotations, config.title);
+      server.registerTool(
+        fullName,
+        {
+          ...config,
+          title: config.title ?? enrichedAnnotations.title!,
+          annotations: enrichedAnnotations
+        },
+        handler as any
+      );
     },
     registerLocalhostTool: (shortName, config, handler) => registerTool(`localhost_${shortName}`, config, handler)
   };

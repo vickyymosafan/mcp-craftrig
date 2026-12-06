@@ -126,6 +126,7 @@ export interface EvidenceRecord {
   description: string;
   path: string | null;
   uri: string | null;
+  artifactSha256?: string | null;
   metadata: Record<string, unknown>;
   createdAt: string;
   createdBy: string;

@@ -20,6 +20,14 @@ import { writeFileAtomicIfChanged } from '../persistence/atomic-file-writer.js';
 import { computeMetricsHash, saveContentAddressedBlob } from '../persistence/evidence-store.js';
 import { evaluateDomVisualA11y, extractAxeFindings } from './visual-a11y-evaluator.js';
 import { auditWebGLCanvases, installWebGLTracker, WEBGL_SHADER_WARNING_PATTERN } from './webgl-audit.js';
+import {
+  auditKeyboardFocusNavigation,
+  collectCwvMetrics,
+  CWV_MAX_GOOD_CLS,
+  CWV_MAX_GOOD_LCP_MS,
+  HYDRATION_WARNING_PATTERN,
+  installCwvTracker
+} from './cwv-and-keyboard-audit.js';
 
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
 
@@ -113,6 +121,7 @@ async function navigateAndSettle(
 interface PageListenerBucket {
   consoleErrors: string[];
   shaderWarnings: string[];
+  hydrationWarnings: string[];
   pageErrors: string[];
   failedRequests: string[];
   httpErrors: Array<{ status: number; url: string }>;
@@ -120,6 +129,7 @@ interface PageListenerBucket {
   snapshot: () => {
     consoleErrors: string[];
     shaderWarnings: string[];
+    hydrationWarnings: string[];
     pageErrors: string[];
     failedRequests: string[];
     httpErrors: Array<{ status: number; url: string }>;
@@ -132,16 +142,21 @@ function attachPageListeners(
 ): PageListenerBucket {
   const consoleErrors: string[] = [];
   const shaderWarnings: string[] = [];
+  const hydrationWarnings: string[] = [];
   const pageErrors: string[] = [];
   const failedRequests: string[] = [];
   const httpErrors: Array<{ status: number; url: string }> = [];
 
   page.on('console', message => {
     const text = message.text();
-    if (message.type() === 'error') consoleErrors.push(text);
+    const type = message.type();
+    if (type === 'error') consoleErrors.push(text);
+    if ((type === 'error' || type === 'warning') && HYDRATION_WARNING_PATTERN.test(text)) {
+      hydrationWarnings.push(text);
+    }
     if (
       options.trackShaders &&
-      (message.type() === 'error' || message.type() === 'warning') &&
+      (type === 'error' || type === 'warning') &&
       WEBGL_SHADER_WARNING_PATTERN.test(text)
     ) {
       shaderWarnings.push(text);
@@ -161,12 +176,14 @@ function attachPageListeners(
   return {
     consoleErrors,
     shaderWarnings,
+    hydrationWarnings,
     pageErrors,
     failedRequests,
     httpErrors,
     reset() {
       consoleErrors.length = 0;
       shaderWarnings.length = 0;
+      hydrationWarnings.length = 0;
       pageErrors.length = 0;
       failedRequests.length = 0;
       httpErrors.length = 0;
@@ -175,6 +192,7 @@ function attachPageListeners(
       return {
         consoleErrors: [...consoleErrors],
         shaderWarnings: [...shaderWarnings],
+        hydrationWarnings: [...hydrationWarnings],
         pageErrors: [...pageErrors],
         failedRequests: [...failedRequests],
         httpErrors: [...httpErrors]
@@ -450,6 +468,7 @@ export class PlaywrightInspector implements BrowserInspectorPort {
         await context.tracing.start({ screenshots: true, snapshots: false });
         await installLoopbackGuard(context, base.origin);
         await installWebGLTracker(context);
+        await installCwvTracker(context);
 
         let page = await context.newPage();
         let listeners = attachPageListeners(page, { trackNetwork: true, trackShaders: true });
@@ -480,6 +499,7 @@ export class PlaywrightInspector implements BrowserInspectorPort {
             };
             const issues: string[] = [];
             let cdpMetrics: ResponsiveViewportResult['cdpMetrics'] = null;
+            let cwvMetrics: ResponsiveViewportResult['cwvMetrics'] = null;
             let tracePath: string | null = null;
 
             try {
@@ -582,13 +602,15 @@ export class PlaywrightInspector implements BrowserInspectorPort {
                 };
               }, { allowedSelectors: input.allowedOverflowSelectors, expectedViewportWidth: viewport.width });
 
-              const { consoleErrors, shaderWarnings, pageErrors, failedRequests, httpErrors } = listeners.snapshot();
+              const { consoleErrors, shaderWarnings, hydrationWarnings, pageErrors, failedRequests, httpErrors } = listeners.snapshot();
+              cwvMetrics = await collectCwvMetrics(page);
               if (metrics.horizontalOverflow > 1) issues.push(`Document has ${metrics.horizontalOverflow}px horizontal overflow.`);
               if (metrics.bodyOverflowXHidden) issues.push('Smoothness defect: <body> or <html> has overflow-x: hidden which breaks compositor fast-path scrolling; use overflow-x: clip instead.');
               if (metrics.backdropFilterCount > 8) issues.push(`Performance defect: ${metrics.backdropFilterCount} elements with backdrop-filter detected; excessive blur on scrolling elements exhausts GPU fillrate.`);
               if (metrics.outOfBoundsElements.length > 0) issues.push(`${metrics.outOfBoundsElements.length} visible element(s) extend beyond the viewport bounds.`);
               if (metrics.brokenImages.length > 0) issues.push(`${metrics.brokenImages.length} image(s) failed to load / broken: ${metrics.brokenImages.slice(0, 3).join(', ')}`);
               if (consoleErrors.length) issues.push(`${consoleErrors.length} browser console error(s).`);
+              if (hydrationWarnings.length) issues.push(`${hydrationWarnings.length} hydration mismatch warning(s) detected.`);
               if (pageErrors.length) issues.push(`${pageErrors.length} uncaught page error(s).`);
               if (httpErrors.some(h => new URL(h.url).origin === base.origin)) issues.push('One or more same-origin requests returned HTTP 4xx/5xx.');
               const localFailedRequests = failedRequests.filter(value => {
@@ -637,6 +659,8 @@ export class PlaywrightInspector implements BrowserInspectorPort {
               overflowElements: metrics.overflowElements,
               outOfBoundsElements: metrics.outOfBoundsElements,
               consoleErrors: snap.consoleErrors,
+              hydrationWarnings: snap.hydrationWarnings,
+              cwvMetrics,
               pageErrors: snap.pageErrors,
               failedRequests: snap.failedRequests,
               httpErrors: snap.httpErrors,
@@ -824,6 +848,7 @@ export class PlaywrightInspector implements BrowserInspectorPort {
         await context.tracing.start({ screenshots: true, snapshots: false });
         await installLoopbackGuard(context, base.origin);
         await installWebGLTracker(context);
+        await installCwvTracker(context);
 
         let page = await context.newPage();
         let listeners = attachPageListeners(page, { trackShaders: true });
@@ -855,6 +880,10 @@ export class PlaywrightInspector implements BrowserInspectorPort {
             let reducedMotionHiddenCount = 0;
             let fontErrors: string[] = [];
             let clsScore: number | null = null;
+            let lcpMs: number | null = null;
+            let ttfbMs: number | null = null;
+            let longTaskCount = 0;
+            let keyboardFocusIssues: NonNullable<VisualA11yCaseResult['keyboardFocusIssues']> = [];
             let cdpMetrics: VisualA11yCaseResult['cdpMetrics'] = null;
             let tracePath: string | null = null;
 
@@ -883,10 +912,20 @@ export class PlaywrightInspector implements BrowserInspectorPort {
               occlusionIssues = domMetrics.occlusionIssues;
               polarityIssues = domMetrics.polarityIssues;
               fontErrors = domMetrics.fontErrors;
-              clsScore = domMetrics.clsScore;
+
+              const cwv = await collectCwvMetrics(page);
+              clsScore = cwv.clsScore;
+              lcpMs = cwv.lcpMs;
+              ttfbMs = cwv.ttfbMs;
+              longTaskCount = cwv.longTaskCount;
 
               const ariaYaml = await page.locator('body').ariaSnapshot({ mode: 'ai', boxes: true }).catch(() => '');
               await writeFileAtomicIfChanged(ariaSnapshotPath, ariaYaml || '# ariaSnapshot unavailable', { skipIfUnchanged: true });
+
+              // Run keyboard Tab & visible focus-ring audit on non-mobile viewports (or sole profile)
+              if (!viewport.isMobile || profiles.length === 1) {
+                keyboardFocusIssues = await auditKeyboardFocusNavigation(page, 15);
+              }
 
               if (input.testReducedMotion) {
                 await page.emulateMedia({ colorScheme, reducedMotion: 'reduce' });
@@ -904,7 +943,7 @@ export class PlaywrightInspector implements BrowserInspectorPort {
                 });
               }
 
-              const { consoleErrors, shaderWarnings, pageErrors } = listeners.snapshot();
+              const { consoleErrors, shaderWarnings, hydrationWarnings, pageErrors } = listeners.snapshot();
               const webglAudit = await auditWebGLCanvases(page, shaderWarnings);
               for (const webglIssue of webglAudit.issues) issues.push(`[${colorScheme}] ${webglIssue}`);
 
@@ -918,6 +957,18 @@ export class PlaywrightInspector implements BrowserInspectorPort {
               }
               if (fontErrors.length > 0) issues.push(`[${colorScheme}] Webfont load errors: ${fontErrors.join(', ')}`);
               if (reducedMotionHiddenCount > 0) issues.push(`[${colorScheme}] ${reducedMotionHiddenCount} primary section/heading(s) remained hidden under prefers-reduced-motion: reduce.`);
+              if (lcpMs !== null && lcpMs > CWV_MAX_GOOD_LCP_MS) {
+                issues.push(`[${colorScheme}] Core Web Vitals defect: LCP ${lcpMs}ms exceeds ${CWV_MAX_GOOD_LCP_MS}ms budget.`);
+              }
+              if (clsScore !== null && clsScore > CWV_MAX_GOOD_CLS) {
+                issues.push(`[${colorScheme}] Core Web Vitals defect: CLS ${clsScore} exceeds ${CWV_MAX_GOOD_CLS} budget.`);
+              }
+              if (keyboardFocusIssues.length > 0) {
+                issues.push(`[${colorScheme}] ${keyboardFocusIssues.length} keyboard focus/trap defect(s): ${keyboardFocusIssues[0]!.kind} on ${keyboardFocusIssues[0]!.selector}.`);
+              }
+              if (hydrationWarnings.length > 0) {
+                issues.push(`[${colorScheme}] ${hydrationWarnings.length} hydration mismatch warning(s) detected.`);
+              }
               if (consoleErrors.length > 0) issues.push(`[${colorScheme}] ${consoleErrors.length} console error(s).`);
               if (pageErrors.length > 0) issues.push(`[${colorScheme}] ${pageErrors.length} uncaught page error(s).`);
 
@@ -972,6 +1023,11 @@ export class PlaywrightInspector implements BrowserInspectorPort {
               reducedMotionHiddenCount,
               fontErrors,
               clsScore,
+              lcpMs,
+              ttfbMs,
+              longTaskCount,
+              keyboardFocusIssues,
+              hydrationWarnings: snap.hydrationWarnings,
               ariaSnapshotPath,
               screenshotPath,
               screenshotBytes,
@@ -1041,6 +1097,12 @@ export class PlaywrightInspector implements BrowserInspectorPort {
       const totalContrastViolations = orderedResults.reduce((sum, item) => sum + item.contrastIssues.length, 0);
       const totalAxeViolations = orderedResults.reduce((sum, item) => sum + item.axeViolations.length, 0);
       const totalIncompleteContrast = orderedResults.reduce((sum, item) => sum + item.incompleteContrast.length, 0);
+      const totalKeyboardFocusIssues = orderedResults.reduce((sum, item) => sum + (item.keyboardFocusIssues?.length ?? 0), 0);
+      const totalHydrationWarnings = orderedResults.reduce((sum, item) => sum + (item.hydrationWarnings?.length ?? 0), 0);
+      const lcpValues = orderedResults.map(item => item.lcpMs).filter((v): v is number => typeof v === 'number');
+      const clsValues = orderedResults.map(item => item.clsScore).filter((v): v is number => typeof v === 'number');
+      const maxLcpMs = lcpValues.length > 0 ? Math.max(...lcpValues) : null;
+      const maxClsScore = clsValues.length > 0 ? Math.max(...clsValues) : null;
       const toggleFailed = themeToggleCheck !== null && !themeToggleCheck.changed;
       const report: VisualA11yAuditReport = {
         runId,
@@ -1054,6 +1116,10 @@ export class PlaywrightInspector implements BrowserInspectorPort {
         totalContrastViolations,
         totalAxeViolations,
         totalIncompleteContrast,
+        maxLcpMs,
+        maxClsScore,
+        totalKeyboardFocusIssues,
+        totalHydrationWarnings,
         themeToggleCheck,
         overallStatus: passedCases === orderedResults.length && !toggleFailed ? 'pass' : 'fail',
         results: orderedResults,

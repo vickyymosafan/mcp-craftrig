@@ -493,21 +493,31 @@ export class TaskService {
     if (!input.path?.trim() && !input.uri?.trim()) {
       throw new ValidationError('Evidence must reference a workspace artifact path or reproducible URI.');
     }
+    let artifactSha256 = input.artifactSha256;
+    if (artifactSha256 === undefined && input.path && this.fileFingerprinter) {
+      const fp = await this.fileFingerprinter.capture(input.path).catch(() => null);
+      if (fp?.exists && fp.sha256) {
+        artifactSha256 = fp.sha256;
+      }
+    }
+    const enrichedInput: Omit<EvidenceRecord, 'id' | 'createdAt'> =
+      artifactSha256 !== undefined ? { ...input, artifactSha256 } : input;
+
     const id = randomUUID();
     const createdAt = now();
     if (this.repository.insertEvidenceDirect) {
-      return this.repository.insertEvidenceDirect(input, id, createdAt);
+      return this.repository.insertEvidenceDirect(enrichedInput, id, createdAt);
     }
     return this.repository.transact(state => {
-      let planId = input.planId;
+      let planId = enrichedInput.planId;
       if (planId && !state.plans[planId]) throw new NotFoundError('Plan', planId);
-      if (input.taskId) {
-        const task = state.tasks[input.taskId];
-        if (!task) throw new NotFoundError('Task', input.taskId);
+      if (enrichedInput.taskId) {
+        const task = state.tasks[enrichedInput.taskId];
+        if (!task) throw new NotFoundError('Task', enrichedInput.taskId);
         if (planId && planId !== task.planId) throw new ValidationError('Evidence planId does not match the task plan.');
         planId = task.planId;
       }
-      const record: EvidenceRecord = { ...input, planId, id, createdAt };
+      const record: EvidenceRecord = { ...enrichedInput, planId, id, createdAt };
       state.evidence[record.id] = record;
       return record;
     });
@@ -620,6 +630,31 @@ export class TaskService {
       return { status: 'blocked', missing: check.missing, failed: check.failed, checkpoints };
     }
 
+    // Tamper-evident verification: confirm recorded evidence artifacts still exist & match artifactSha256
+    const integrityFailures: string[] = [];
+    if (this.fileFingerprinter) {
+      const evidenceById = new Map(evidence.map(e => [e.id, e]));
+      const checkedEvidenceIds = new Set<string>();
+      for (const cp of checkpoints) {
+        if (!cp.required || cp.status !== 'pass') continue;
+        for (const evId of cp.evidenceIds) {
+          if (checkedEvidenceIds.has(evId)) continue;
+          checkedEvidenceIds.add(evId);
+          const ev = evidenceById.get(evId);
+          if (!ev?.path || !ev.artifactSha256) continue;
+          const currentFp = await this.fileFingerprinter.capture(ev.path).catch(() => null);
+          if (!currentFp || !currentFp.exists || currentFp.size === 0) {
+            integrityFailures.push(`Evidence "${ev.title}" (${ev.path}) is missing or empty on disk.`);
+          } else if (currentFp.sha256 && currentFp.sha256 !== ev.artifactSha256) {
+            integrityFailures.push(`Evidence "${ev.title}" (${ev.path}) failed SHA-256 integrity check (modified after recording).`);
+          }
+        }
+      }
+    }
+    if (integrityFailures.length > 0) {
+      return { status: 'blocked', missing: check.missing, failed: integrityFailures, checkpoints };
+    }
+
     const traceability = computeRequirementTraceabilityFromSlice(tasks, blueprint);
     const workingTree = this.gitChangesReader
       ? await this.gitChangesReader.readWorkingTreeChanges().catch(() => ({ isGitRepo: false, changedFiles: [], entries: [] }))
@@ -643,6 +678,19 @@ export class TaskService {
       preloadedWorkingTree: workingTree,
       ...(this.fileFingerprinter ? { fileFingerprinter: this.fileFingerprinter } : {})
     });
+
+    if (fileSyncAudit.secretLeaks.length > 0) {
+      const leakMessages = fileSyncAudit.secretLeaks.map(
+        leak => `Secret leak [${leak.ruleId}] in ${leak.path}${leak.line > 0 ? `:${leak.line}` : ''} (${leak.redactedMatch})`
+      );
+      return {
+        status: 'blocked',
+        missing: check.missing,
+        failed: leakMessages,
+        checkpoints,
+        fileSyncAudit
+      };
+    }
 
     return {
       status: 'pass',

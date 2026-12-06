@@ -27,7 +27,32 @@ export function buildInitialCheckpoints(plan: ExecutionPlan, timestamp: string):
   }));
 }
 
+export const MAX_GOOD_LCP_MS = 2500;
+export const MAX_GOOD_CLS_SCORE = 0.1;
+
 export function validateVisualOrA11yCheckpointEvidence(dimension: string, attached: readonly EvidenceRecord[]): void {
+  if (dimension === 'performance') {
+    const browserReports = attached.filter(ev => ev.kind === 'browser-report');
+    for (const report of browserReports) {
+      const maxLcpMs = typeof report.metadata.maxLcpMs === 'number' ? report.metadata.maxLcpMs : null;
+      const maxClsScore = typeof report.metadata.maxClsScore === 'number' ? report.metadata.maxClsScore : null;
+      if (maxLcpMs !== null && maxLcpMs > MAX_GOOD_LCP_MS) {
+        throw new ValidationError(
+          `Cannot mark performance PASS while browser report LCP (${maxLcpMs}ms) exceeds the ${MAX_GOOD_LCP_MS}ms budget.`
+        );
+      }
+      if (maxClsScore !== null && maxClsScore > MAX_GOOD_CLS_SCORE) {
+        throw new ValidationError(
+          `Cannot mark performance PASS while browser report CLS (${maxClsScore}) exceeds the ${MAX_GOOD_CLS_SCORE} budget.`
+        );
+      }
+      if (report.metadata.overallStatus === 'fail') {
+        throw new ValidationError('Cannot mark performance PASS using a failing browser report.');
+      }
+    }
+    return;
+  }
+
   if (dimension !== 'typography-color' && dimension !== 'accessibility') return;
 
   if (attached.every(ev => ev.kind === 'screenshot')) {
@@ -52,9 +77,16 @@ export function validateVisualOrA11yCheckpointEvidence(dimension: string, attach
   for (const report of visualA11yReports) {
     const contrastViolations = Number(report.metadata.totalContrastViolations ?? 0);
     const axeViolations = Number(report.metadata.totalAxeViolations ?? 0);
-    if (report.metadata.overallStatus !== 'pass' || contrastViolations > 0 || axeViolations > 0) {
+    const keyboardFocusIssues = Number(report.metadata.totalKeyboardFocusIssues ?? 0);
+    const hydrationWarnings = Number(report.metadata.totalHydrationWarnings ?? 0);
+    if (
+      report.metadata.overallStatus !== 'pass' ||
+      contrastViolations > 0 ||
+      axeViolations > 0 ||
+      (dimension === 'accessibility' && (keyboardFocusIssues > 0 || hydrationWarnings > 0))
+    ) {
       throw new ValidationError(
-        `Cannot mark ${dimension} PASS while visual-a11y audit reports failures (status=${String(report.metadata.overallStatus)}, contrastViolations=${contrastViolations}, axeViolations=${axeViolations}).`
+        `Cannot mark ${dimension} PASS while visual-a11y audit reports failures (status=${String(report.metadata.overallStatus)}, contrastViolations=${contrastViolations}, axeViolations=${axeViolations}, keyboardFocusIssues=${keyboardFocusIssues}, hydrationWarnings=${hydrationWarnings}).`
       );
     }
 
