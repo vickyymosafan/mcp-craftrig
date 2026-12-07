@@ -56,6 +56,18 @@ export const SKILL_ROUTING_RULES: readonly SkillRoutingRule[] = [
     reasonWhenSkipped: 'Skipped because blueprint has no frontend UI workstream.'
   },
   {
+    skill: 'content-writing-id',
+    domains: ['frontend', 'design', 'responsive'],
+    alwaysIfUi: true,
+    reasonWhenSkipped: 'Skipped because project UI language is English-only or has no UI copy surface.'
+  },
+  {
+    skill: 'content-writing-en',
+    domains: ['frontend', 'design', 'responsive'],
+    alwaysIfUi: true,
+    reasonWhenSkipped: 'Skipped because project UI language is Indonesian-only or has no UI copy surface.'
+  },
+  {
     skill: 'backend-implementation',
     domains: ['backend', 'data'],
     pattern: /backend|api|server|endpoint|database|prisma|drizzle|sql|auth|webhook|payment/i,
@@ -133,6 +145,14 @@ export interface BlueprintSkillRoutingResult {
   skippedSkills: Array<{ skill: string; reason: string }>;
 }
 
+export function selectContentWritingSkills(blueprint: ProjectBlueprint): string[] {
+  const hasUi = blueprint.domains.some(d => ['frontend', 'design', 'responsive', 'threejs', 'motion'].includes(d));
+  if (!hasUi) return [];
+  const lang = blueprint.contentPolicy?.language ?? 'en';
+  if (lang === 'bilingual') return ['content-writing-id', 'content-writing-en'];
+  return lang === 'id' ? ['content-writing-id'] : ['content-writing-en'];
+}
+
 export function routeSkillsForBlueprint(blueprint: ProjectBlueprint): BlueprintSkillRoutingResult {
   const domains = new Set<WorkDomain>(blueprint.domains);
   const hasUi = ['frontend', 'design', 'responsive', 'threejs', 'motion'].some(d => domains.has(d as WorkDomain));
@@ -142,6 +162,8 @@ export function routeSkillsForBlueprint(blueprint: ProjectBlueprint): BlueprintS
     ...blueprint.phases.flatMap(p => [p.name, p.goal, ...p.features, ...p.acceptanceCriteria]),
     ...blueprint.requirements.map(r => r.title)
   ].join(' ');
+  const contentLang = blueprint.contentPolicy?.language
+    ?? ((corpus.match(/\b(?:halaman|toko|keranjang|pembayaran|pengguna|katalog|daftar|masuk|beranda|produk)\b/gi) ?? []).length >= 2 ? 'id' : 'en');
 
   const activeSkills: string[] = [];
   const deterministicDeferredSkills: Array<{ skill: string; reason: string }> = [];
@@ -153,7 +175,7 @@ export function routeSkillsForBlueprint(blueprint: ProjectBlueprint): BlueprintS
     const uiMatch = Boolean(rule.alwaysIfUi && hasUi);
 
     let needed = domainMatch || patternMatch || uiMatch;
-    // Strict guards for expensive specialist skills
+    // Strict guards for expensive specialist & language-specific skills
     if (rule.skill === 'threejs-shaders') {
       needed = domains.has('threejs') || blueprint.stack.threejs || patternMatch;
     } else if (rule.skill === 'motion-animation') {
@@ -162,6 +184,10 @@ export function routeSkillsForBlueprint(blueprint: ProjectBlueprint): BlueprintS
       needed = domains.has('backend') || domains.has('data') || Boolean(blueprint.stack.database) || Boolean(blueprint.stack.auth);
     } else if (rule.skill === 'security-review') {
       needed = domains.has('security') || domains.has('backend') || Boolean(blueprint.stack.auth) || patternMatch;
+    } else if (rule.skill === 'content-writing-id') {
+      needed = hasUi && (contentLang === 'id' || contentLang === 'bilingual');
+    } else if (rule.skill === 'content-writing-en') {
+      needed = hasUi && (contentLang === 'en' || contentLang === 'bilingual');
     }
 
     if (!needed) {

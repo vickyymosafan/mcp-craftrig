@@ -74,6 +74,7 @@ export interface VisualA11yToolInput {
   evidenceDirectory: string;
   timeoutMs: number;
   captureScreenshots?: ScreenshotCaptureMode | undefined;
+  forbid3DCopy?: boolean | undefined;
 }
 
 export function toCreatePlanInput(input: CreatePlanToolInput): CreatePlanInput {
@@ -149,6 +150,7 @@ export function toVisualA11yAuditInput(input: VisualA11yToolInput): VisualA11yAu
     expectedSectionPolarity: input.expectedSectionPolarity,
     themeToggleSelector: input.themeToggleSelector,
     captureScreenshots: input.captureScreenshots,
+    forbid3DCopy: input.forbid3DCopy,
     testReducedMotion: input.testReducedMotion,
     evidenceDirectory: input.evidenceDirectory,
     timeoutMs: input.timeoutMs

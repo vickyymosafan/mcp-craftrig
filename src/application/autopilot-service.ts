@@ -13,7 +13,7 @@ import type { TaskService } from './task-service.js';
 import { buildPlanConventionalCommit } from './commit-message-builder.js';
 import type { FinalFileSyncAudit } from './final-file-sync-audit.js';
 import { computeRequirementTraceabilityFromSlice } from './plan-analytics.js';
-import { estimateTokens, skillPathFor } from './skill-router.js';
+import { estimateTokens, selectContentWritingSkills, skillPathFor } from './skill-router.js';
 
 export type AutopilotState = 'dispatch' | 'verify' | 'repair' | 'waiting' | 'needs_human' | 'done';
 
@@ -159,6 +159,12 @@ export interface CompactTaskPacket {
   failureContext?: RepairFailureContext;
   groundingRules: string[];
   themePolicy: { mode: string; direction: string | null } | null;
+  contentPolicy?: {
+    language: 'id' | 'en' | 'bilingual';
+    tone: string | null;
+    forbid3DCopy: boolean;
+    recommendedSkillUris: string[];
+  } | null;
   estimatedTokens: number;
   tokenBudgetApplied: number;
 }
@@ -167,7 +173,8 @@ const GROUNDING_RULES: string[] = [
   'Ground every import, symbol, and route on actual disk files or upstreamHandoffs[].verifiedExports — never guess APIs or file paths.',
   'If requirements, APIs, or secrets are missing/ambiguous, DO NOT fabricate; call craftrig_complete_task(status="blocked", reason="INSUFFICIENT_CONTEXT: ...", handoff.insufficientContext=[...]).',
   'Edit only your locked ownedPaths; call craftrig_acquire_file_locks + craftrig_check_file_sync before touching any additional shared file.',
-  'Record verifiable evidence before craftrig_complete_task and list only real disk-verified paths in handoff.changedFiles.'
+  'Record verifiable evidence before craftrig_complete_task and list only real disk-verified paths in handoff.changedFiles.',
+  'UI copy MUST follow contentPolicy language (content-writing-id / content-writing-en) and NEVER contain "3D", "3-D", "tiga dimensi", "three-dimensional", "WebGL", or "Three.js" words/sentences.'
 ];
 
 const HIGH_SIGNAL_EVIDENCE_KEYS = [
@@ -420,6 +427,18 @@ export class AutopilotService {
       .slice(0, 1)
       .map(s => ({ name: s, path: skillPathFor(s), uri: `craftrig://skills/${s}` }));
 
+    const contentSkillUris = blueprint
+      ? selectContentWritingSkills(blueprint).map(s => `craftrig://skills/${s}`)
+      : [];
+    const contentPolicy = blueprint?.contentPolicy
+      ? {
+          language: blueprint.contentPolicy.language,
+          tone: blueprint.contentPolicy.tone,
+          forbid3DCopy: blueprint.contentPolicy.forbid3DCopy,
+          recommendedSkillUris: contentSkillUris
+        }
+      : null;
+
     const packet: CompactTaskPacket = {
       planId,
       planTitle: plan.title,
@@ -444,6 +463,7 @@ export class AutopilotService {
       ...(failureContext ? { failureContext } : {}),
       groundingRules: GROUNDING_RULES,
       themePolicy: blueprint ? blueprint.themePolicy : null,
+      ...(contentPolicy ? { contentPolicy } : {}),
       estimatedTokens: 0,
       tokenBudgetApplied: maxPacketTokens
     };

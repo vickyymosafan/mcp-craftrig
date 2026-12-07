@@ -29,8 +29,8 @@ The mandate to "avoid AI slop" does **NOT** mean designing flat, boring, sterile
 | **Color & Polarity** | Blinding uncalibrated pink/purple neon gradients (`#FF0080` / `#7928CA`), or forcing dark sections with broken light-mode tokens. | Calibrated dual-polarity palettes: Crisp/Warm Light (`#FAF9F6` / `#FFFFFF` + deep charcoal ink `#111827`) and/or Deep Obsidian Dark (`#07090E` + platinum `#F1F5F9`) with disciplined Emerald/Cyan/Amber accents. |
 | **Glass & Surfaces** | Milky white cards or muddy translucent pills with unreadable text (WCAG < 3:1 failure, e.g. dark ink on dark badge). | Surface-scoped solid/elevated cards or calibrated glass (`rgba(255,255,255,0.82)` in Light, `rgba(17,24,39,0.78)` in Dark + `backdrop-filter`) with paired foreground tokens ($\ge 7:1$ body, $\ge 4.5:1$ UI). |
 | **Layout** | Repetitive equal-width boxes, broken mobile overflow, static tables. | Asymmetric Bento grids (7/5 column splits), fluid micro-mesh/editorial rhythm, responsive clamp typography. |
-| **Content & Copy** | Cliché buzzwords ("*10,000x Quantum AI Synergy Alchemy*"). | Authentic domain metrics ("*p99 latency < 4.2ms*", "*eBPF kernel ring buffer*"). |
-| **Interactivity** | Broken unhandled exceptions, non-clickable buttons due to canvas z-index. | Interactive telemetry/3D canvases with `pointer-events` isolation, high-contrast HUD scrims, snappy spring transforms. |
+| **Content & Copy** | Cliché buzzwords ("*10,000x Quantum AI Synergy Alchemy*") or leaking technical jargon ("*3D experience*", "*WebGL*") into user-facing copy. | Authentic domain copy guided by `content-writing-id` / `content-writing-en` ("*p99 latency < 4.2ms*", "*320 gsm brushed twill*") — zero "3D" words or sentences in UI content. |
+| **Interactivity** | Broken unhandled exceptions, non-clickable buttons due to canvas z-index. | Interactive data visualizers and product canvases with `pointer-events` isolation, high-contrast HUD scrims, snappy spring transforms. |
 
 ---
 

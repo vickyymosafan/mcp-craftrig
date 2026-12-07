@@ -62,7 +62,8 @@ Instead of static filler text or fake stock charts, embed live, lightweight canv
 Whether implementing crisp/warm Light surfaces, deep Obsidian Dark surfaces, or scoped translucent panels:
 - Maintain **WCAG AA ($\ge 4.5:1$ normal, $\ge 3:1$ UI) and target AAA ($\ge 7:1$ body)** in **every** enabled theme mode (`light` and/or `dark`) against the actual alpha-composited background.
 - Never place low-contrast muted text or bare theme-global ink tokens on translucent cards, badges, or inverted contrast bands. Pair every badge/pill/HUD with surface-scoped `bg` + `fg` + `border` tokens (or `light-dark()`).
-- When placing badges, labels, or CTAs over dynamic photography, gradients, or a Three.js `<canvas>`, add a calibrated scrim/backdrop so text contrast stays $\ge 4.5:1$ regardless of underlying scene motion.
+- When placing badges, labels, or CTAs over dynamic photography, gradients, or an interactive `<canvas>`, add a calibrated scrim/backdrop so text contrast stays $\ge 4.5:1$ regardless of underlying scene motion.
+- Keep all user-facing UI text aligned with `content-writing-id` and/or `content-writing-en`: natural language, zero placeholder text, and zero "3D" / rendering-engine jargon in visible content.
 - Always provide high-visibility keyboard focus rings:
   ```css
   :focus-visible {

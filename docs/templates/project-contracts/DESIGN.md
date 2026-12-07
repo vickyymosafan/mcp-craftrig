@@ -24,6 +24,7 @@ Recorded from the design menu (`craftrig://design-options`). Unanswered items us
 - Motion level / interaction feedback / background: TBD
 - Accessibility target / responsive priority: TBD
 - Copy tone / language: TBD
+- Copy guardrails: Follow `content-writing-id` and/or `content-writing-en`; zero "3D" / "tiga dimensi" / "three-dimensional" / "WebGL" / "Three.js" words in user-facing UI copy; zero placeholder text.
 
 ## Color profile
 - Default palette constraint (only when the user did not choose a color family): no pink.

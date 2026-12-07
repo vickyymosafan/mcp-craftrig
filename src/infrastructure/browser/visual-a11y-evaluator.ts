@@ -7,7 +7,8 @@ import type {
   PolarityMismatchIssue,
   SectionPolarityMode,
   TargetSizeIssue,
-  TypographyIssue
+  TypographyIssue,
+  VisibleTextSample
 } from '../../domain/ports.js';
 
 export interface DomVisualA11yMetrics {
@@ -18,6 +19,7 @@ export interface DomVisualA11yMetrics {
   polarityIssues: PolarityMismatchIssue[];
   fontErrors: string[];
   clsScore: number | null;
+  visibleTextSamples: VisibleTextSample[];
 }
 
 /**
@@ -321,6 +323,56 @@ export function evaluateDomVisualA11y(params: {
     }
   }
 
+  const visibleTextSamples: VisibleTextSample[] = [];
+  const seenTextKeys = new Set<string>();
+  const addTextSample = (selector: string, tag: string, raw: string) => {
+    const cleaned = raw.replace(/\s+/g, ' ').trim();
+    if (!cleaned || cleaned.length < 2 || visibleTextSamples.length >= 180) return;
+    const key = `${tag}|${cleaned.slice(0, 80).toLowerCase()}`;
+    if (seenTextKeys.has(key)) return;
+    seenTextKeys.add(key);
+    visibleTextSamples.push({ selector, tag, text: cleaned.slice(0, 400) });
+  };
+
+  if (document.title) {
+    addTextSample('head > title', 'title', document.title);
+  }
+  const metaDesc = document.querySelector<HTMLMetaElement>('meta[name="description"]')?.content;
+  if (metaDesc) {
+    addTextSample('meta[name="description"]', 'meta', metaDesc);
+  }
+
+  const readNonCodeText = (node: Node): string => {
+    if (node.nodeType === Node.TEXT_NODE) return node.textContent ?? '';
+    if (node.nodeType !== Node.ELEMENT_NODE) return '';
+    const el = node as Element;
+    const tag = el.tagName;
+    if (tag === 'CODE' || tag === 'PRE' || tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'SVG') {
+      return '';
+    }
+    let acc = '';
+    for (const child of Array.from(el.childNodes)) {
+      acc += readNonCodeText(child);
+    }
+    return acc;
+  };
+
+  for (const el of Array.from(document.querySelectorAll('h1, h2, h3, h4, h5, h6, p, a, button, li, label, span, figcaption, blockquote, td, th'))) {
+    if (visibleTextSamples.length >= 180) break;
+    if (el.closest('code, pre, script, style, noscript, svg, [aria-hidden="true"]')) continue;
+    const style = getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) continue;
+    // Prefer leaf-ish containers or direct text to avoid duplicating whole paragraphs inside every parent
+    const hasDirectText = Array.from(el.childNodes).some(
+      child => child.nodeType === Node.TEXT_NODE && (child.textContent ?? '').trim().length > 0
+    );
+    const tagLower = el.tagName.toLowerCase();
+    if (!hasDirectText && tagLower !== 'a' && tagLower !== 'button' && !tagLower.startsWith('h')) continue;
+    addTextSample(describeElement(el), tagLower, readNonCodeText(el));
+  }
+
   return {
     contrastIssues,
     typographyIssues,
@@ -328,7 +380,8 @@ export function evaluateDomVisualA11y(params: {
     occlusionIssues,
     polarityIssues,
     fontErrors: [...new Set(fontErrors)],
-    clsScore: null
+    clsScore: null,
+    visibleTextSamples
   };
 }
 

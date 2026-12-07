@@ -16,6 +16,7 @@ import type {
   VisualA11yCaseResult
 } from '../../domain/ports.js';
 import { assertLocalhostUrl } from '../security/workspace-guard.js';
+import { auditContentCopy } from '../../domain/content-copy-auditor.js';
 import { writeFileAtomicIfChanged } from '../persistence/atomic-file-writer.js';
 import { computeMetricsHash, saveContentAddressedBlob } from '../persistence/evidence-store.js';
 import { evaluateDomVisualA11y, extractAxeFindings } from './visual-a11y-evaluator.js';
@@ -884,6 +885,7 @@ export class PlaywrightInspector implements BrowserInspectorPort {
             let ttfbMs: number | null = null;
             let longTaskCount = 0;
             let keyboardFocusIssues: NonNullable<VisualA11yCaseResult['keyboardFocusIssues']> = [];
+            let contentCopyIssues: NonNullable<VisualA11yCaseResult['contentCopyIssues']> = [];
             let cdpMetrics: VisualA11yCaseResult['cdpMetrics'] = null;
             let tracePath: string | null = null;
 
@@ -912,6 +914,10 @@ export class PlaywrightInspector implements BrowserInspectorPort {
               occlusionIssues = domMetrics.occlusionIssues;
               polarityIssues = domMetrics.polarityIssues;
               fontErrors = domMetrics.fontErrors;
+              const copyAudit = auditContentCopy(domMetrics.visibleTextSamples, {
+                forbid3DCopy: input.forbid3DCopy ?? true
+              });
+              contentCopyIssues = copyAudit.issues;
 
               const cwv = await collectCwvMetrics(page);
               clsScore = cwv.clsScore;
@@ -968,6 +974,13 @@ export class PlaywrightInspector implements BrowserInspectorPort {
               }
               if (hydrationWarnings.length > 0) {
                 issues.push(`[${colorScheme}] ${hydrationWarnings.length} hydration mismatch warning(s) detected.`);
+              }
+              const copyErrors = contentCopyIssues.filter(item => item.severity === 'error');
+              if (copyErrors.length > 0) {
+                const firstErr = copyErrors[0]!;
+                issues.push(
+                  `[${colorScheme}] ${copyErrors.length} forbidden content copy defect(s): ${firstErr.category} ("${firstErr.matchedText}") on ${firstErr.selector}.`
+                );
               }
               if (consoleErrors.length > 0) issues.push(`[${colorScheme}] ${consoleErrors.length} console error(s).`);
               if (pageErrors.length > 0) issues.push(`[${colorScheme}] ${pageErrors.length} uncaught page error(s).`);
@@ -1028,6 +1041,7 @@ export class PlaywrightInspector implements BrowserInspectorPort {
               longTaskCount,
               keyboardFocusIssues,
               hydrationWarnings: snap.hydrationWarnings,
+              contentCopyIssues,
               ariaSnapshotPath,
               screenshotPath,
               screenshotBytes,
@@ -1099,6 +1113,14 @@ export class PlaywrightInspector implements BrowserInspectorPort {
       const totalIncompleteContrast = orderedResults.reduce((sum, item) => sum + item.incompleteContrast.length, 0);
       const totalKeyboardFocusIssues = orderedResults.reduce((sum, item) => sum + (item.keyboardFocusIssues?.length ?? 0), 0);
       const totalHydrationWarnings = orderedResults.reduce((sum, item) => sum + (item.hydrationWarnings?.length ?? 0), 0);
+      const totalContentCopyErrors = orderedResults.reduce(
+        (sum, item) => sum + (item.contentCopyIssues?.filter(c => c.severity === 'error').length ?? 0),
+        0
+      );
+      const totalContentCopyWarnings = orderedResults.reduce(
+        (sum, item) => sum + (item.contentCopyIssues?.filter(c => c.severity === 'warning').length ?? 0),
+        0
+      );
       const lcpValues = orderedResults.map(item => item.lcpMs).filter((v): v is number => typeof v === 'number');
       const clsValues = orderedResults.map(item => item.clsScore).filter((v): v is number => typeof v === 'number');
       const maxLcpMs = lcpValues.length > 0 ? Math.max(...lcpValues) : null;
@@ -1120,6 +1142,8 @@ export class PlaywrightInspector implements BrowserInspectorPort {
         maxClsScore,
         totalKeyboardFocusIssues,
         totalHydrationWarnings,
+        totalContentCopyErrors,
+        totalContentCopyWarnings,
         themeToggleCheck,
         overallStatus: passedCases === orderedResults.length && !toggleFailed ? 'pass' : 'fail',
         results: orderedResults,

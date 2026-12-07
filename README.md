@@ -7,8 +7,8 @@
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.12.0-brightgreen.svg)](package.json)
 [![TypeScript](https://img.shields.io/badge/TypeScript-Strict-blue.svg)](tsconfig.json)
 [![MCP Protocol](https://img.shields.io/badge/MCP-SDK%20v2%20%7C%2039%20Tools-purple.svg)](https://modelcontextprotocol.io)
-[![Agent Skills](https://img.shields.io/badge/Skills-21%20Portable-indigo.svg)](.agent/skills/)
-[![Test Suite](https://img.shields.io/badge/Tests-118%2F118%20PASS-success.svg)](tests/)
+[![Agent Skills](https://img.shields.io/badge/Skills-23%20Portable-indigo.svg)](.agent/skills/)
+[![Test Suite](https://img.shields.io/badge/Tests-124%2F124%20PASS-success.svg)](tests/)
 
 **Craftrig** is an open-source Model Context Protocol (MCP) server engineered to orchestrate multi-agent coding workflows with **Clean Architecture**, **Blueprint Architect interviews**, **token-efficient multi-phase DAG autopilot**, **case-insensitive file ownership locks with SHA-256 drift detection**, **automated localhost Playwright QA**, **mandatory final file-sync audits**, and **Conventional Commits 1.0.0 generation (without pushing)**.
 
@@ -92,7 +92,7 @@ Even without creating an execution plan, you can use Craftrig directly for rapid
 2. Discover same-origin routes with `localhost_discover_routes`.
 3. Run Playwright checks via `SharedBrowserPool` (max 4 concurrent contexts, failures-only JPEG screenshots deduplicated by SHA-256, CDP traces on failure):
    - `localhost_inspect_responsive` (13 default viewport profiles, 320px–1920px, overflow, real Core Web Vitals LCP/CLS/TTFB/Long Tasks via `PerformanceObserver`, React/Next.js hydration mismatch, and console/network error checks)
-   - `localhost_audit_visual_a11y` (dual-theme `light`/`dark`, `@axe-core/playwright` WCAG 2.2 AA, keyboard `Tab` & visible focus ring WCAG 2.1.2/2.4.7/2.4.11 audit, real CWV LCP/CLS, alpha-composited contrast, section polarity, typography, occlusion, target size, `prefers-reduced-motion`, WebGL canvas/context-leak guard, `ariaSnapshot`, and automatic semantic regression diff against the previous run)
+   - `localhost_audit_visual_a11y` (dual-theme `light`/`dark`, `@axe-core/playwright` WCAG 2.2 AA, keyboard `Tab` & visible focus ring WCAG 2.1.2/2.4.7/2.4.11 audit, real CWV LCP/CLS, alpha-composited contrast, section polarity, typography, occlusion, target size, `prefers-reduced-motion`, zero-token UI content copy guard blocking "3D" words/sentences & placeholders, WebGL canvas/context-leak guard, `ariaSnapshot`, and automatic semantic regression diff against the previous run)
    - `localhost_run_interaction_scenario` (bounded non-destructive UI flow assertions)
 4. Stop tracked dev servers via `localhost_stop_dev_server`. Every passing QA tool and `localhost_stop_dev_server` automatically emits **`fileSyncAudit`** + **`conventionalCommit`** (no push) alongside an explicit `[FINAL OUTPUT REQUIREMENT — AUTO FILE-SYNC AUDIT & NO PUSH]` notice block.
 
@@ -108,7 +108,8 @@ Even without creating an execution plan, you can use Craftrig directly for rapid
 2. **Mandatory Conventional Commits 1.0.0 Output (Never Pushes):**
    - Automatically formats `<type>(<scope>)[!]: <imperative description>` (`<= 72` chars) + structured body + `Refs:` / `BREAKING CHANGE:` footers across every final tool output, checklist, and `craftrig_prepare_commit_message` with `noPush: true`.
 3. **Anti-Gaming Hard Quality Gate & Tamper-Evident Evidence:**
-   - `PASS` checkpoints require valid plan-scoped `evidenceId`s with tamper-evident **SHA-256 artifact hashes** re-verified at gate evaluation, **independent verification enforcement** (blocks implementation authors from self-approving manual QA checkpoints while allowing zero-token deterministic tools), and real hard thresholds (`LCP <= 2500ms`, `CLS <= 0.1`, zero keyboard traps/missing focus rings, zero hydration mismatches, zero secret leaks, and no modified/missing artifacts).
+   - `PASS` checkpoints require valid plan-scoped `evidenceId`s with tamper-evident **SHA-256 artifact hashes** re-verified at gate evaluation, **independent verification enforcement** (blocks implementation authors from self-approving manual QA checkpoints while allowing zero-token deterministic tools), and real hard thresholds (`LCP <= 2500ms`, `CLS <= 0.1`, zero keyboard traps/missing focus rings, zero hydration mismatches, zero forbidden "3D"/placeholder UI copy, zero secret leaks, and no modified/missing artifacts).
+   - **Bilingual Content Writing Skills (`content-writing-id` & `content-writing-en`):** Language-aware lazy routing loads Indonesian EYD V UX writing rules or English WCAG 2.2 plain-language rules on demand (progressive disclosure via `references/`) with strict zero-"3D"-copy enforcement.
    - Lean SQLite WAL backend (`node:sqlite`, 512 KB cache cap, bounded WAL, idle auto-close to 0 RAM) + 50 MB default LRU evidence quota (`blobs/<sha256>.jpg`) that protects active and `PASS` checkpoint artifacts.
 4. **MCP SDK v2 Native Capabilities:**
    - All **39 tool names** strictly satisfy `^[a-zA-Z0-9_-]{1,50}$` with human-readable `title`, explicit `openWorldHint: false`, and built-in `ServerOptions.instructions` so every tool auto-enables cleanly in Antigravity (`mcp_craftrig_<tool>` `<= 64` chars) and all other MCP hosts.

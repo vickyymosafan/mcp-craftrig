@@ -167,6 +167,8 @@ export function formatVisualA11yReportForWire(report: VisualA11yAuditReport, det
     maxClsScore: report.maxClsScore ?? null,
     totalKeyboardFocusIssues: report.totalKeyboardFocusIssues ?? 0,
     totalHydrationWarnings: report.totalHydrationWarnings ?? 0,
+    totalContentCopyErrors: report.totalContentCopyErrors ?? 0,
+    totalContentCopyWarnings: report.totalContentCopyWarnings ?? 0,
     themeToggleCheck: report.themeToggleCheck,
     overallStatus: report.overallStatus,
     reportPath: report.reportPath,

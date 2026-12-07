@@ -141,14 +141,16 @@ export function validateVisualOrA11yCheckpointEvidence(dimension: string, attach
     const axeViolations = Number(report.metadata.totalAxeViolations ?? 0);
     const keyboardFocusIssues = Number(report.metadata.totalKeyboardFocusIssues ?? 0);
     const hydrationWarnings = Number(report.metadata.totalHydrationWarnings ?? 0);
+    const contentCopyErrors = Number(report.metadata.totalContentCopyErrors ?? 0);
     if (
       report.metadata.overallStatus !== 'pass' ||
       contrastViolations > 0 ||
       axeViolations > 0 ||
+      contentCopyErrors > 0 ||
       (dimension === 'accessibility' && (keyboardFocusIssues > 0 || hydrationWarnings > 0))
     ) {
       throw new ValidationError(
-        `Cannot mark ${dimension} PASS while visual-a11y audit reports failures (status=${String(report.metadata.overallStatus)}, contrastViolations=${contrastViolations}, axeViolations=${axeViolations}, keyboardFocusIssues=${keyboardFocusIssues}, hydrationWarnings=${hydrationWarnings}).`
+        `Cannot mark ${dimension} PASS while visual-a11y audit reports failures (status=${String(report.metadata.overallStatus)}, contrastViolations=${contrastViolations}, axeViolations=${axeViolations}, keyboardFocusIssues=${keyboardFocusIssues}, hydrationWarnings=${hydrationWarnings}, contentCopyErrors=${contentCopyErrors}).`
       );
     }
 

@@ -15,7 +15,7 @@ import type {
 import type { WorkDomain } from '../domain/models.js';
 import type { BlueprintArtifactWriterPort, RepoScannerPort, StateRepository } from '../domain/ports.js';
 import { NotFoundError, ValidationError } from '../domain/errors.js';
-import { detectDomainsFromText } from './blueprint-parser.js';
+import { detectDomainsFromText, inferContentPolicyFromText } from './blueprint-parser.js';
 import {
   COMPLETENESS_THRESHOLD,
   hasYesSignal,
@@ -194,6 +194,7 @@ export function renderBlueprintMarkdown(blueprint: ProjectBlueprint): string {
     `- Three.js / 3D: ${blueprint.stack.threejs ? 'Enabled' : 'Disabled (skill skipped)'}`,
     `- Custom Motion: ${blueprint.stack.motion ? 'Enabled' : 'Disabled (skill skipped)'}`,
     `- Theme Mode: ${blueprint.themePolicy.mode}${blueprint.themePolicy.direction ? ` (${blueprint.themePolicy.direction})` : ''}`,
+    `- Content Policy: language=${blueprint.contentPolicy?.language ?? 'id'}, forbid3DCopy=${blueprint.contentPolicy?.forbid3DCopy !== false ? 'true (no "3D" words/sentences in UI content)' : 'false'}`,
     `- Routes: ${blueprint.routes.join(', ')}`,
     ''
   ];
@@ -699,6 +700,11 @@ export class BlueprintArchitectService {
       });
     }
 
+    const langAns = ans('content.language');
+    const contentPolicy = langAns
+      ? inferContentPolicyFromText(langAns)
+      : inferContentPolicyFromText(`${session.initialIdea} ${ans('scope.features')}`);
+
     const timestamp = now();
     return {
       id: randomUUID(),
@@ -718,6 +724,7 @@ export class BlueprintArchitectService {
         mode: themeMode,
         direction: ans('design.direction') || null
       },
+      contentPolicy,
       autonomyMode,
       routes,
       domains: [...domains],

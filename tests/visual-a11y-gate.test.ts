@@ -213,8 +213,8 @@ test('PlaywrightInspector.auditVisualA11y detects light-mode black-on-black badg
     <body>
       <main>
         <section class="dark-band" data-surface="dark">
-          <span class="badge">WEBGL · 60 FPS</span>
-          <h1>Interactive 3D Garment Inspection</h1>
+          <span class="badge">ATELIER · LIVE</span>
+          <h1>Tailored Garment Inspection</h1>
         </section>
       </main>
     </body>
@@ -235,8 +235,8 @@ test('PlaywrightInspector.auditVisualA11y detects light-mode black-on-black badg
     <body>
       <main>
         <section class="adaptive-band">
-          <span class="badge">WEBGL · 60 FPS</span>
-          <h1>Interactive 3D Garment Inspection</h1>
+          <span class="badge">ATELIER · LIVE</span>
+          <h1>Tailored Garment Inspection</h1>
         </section>
       </main>
     </body>

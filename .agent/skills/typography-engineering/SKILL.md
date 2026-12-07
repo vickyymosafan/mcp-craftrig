@@ -11,7 +11,7 @@ compatibility: Works with Agent Skills-compatible hosts and the Craftrig MCP ser
 3. Validate font size, line-height, letter spacing, line length, hierarchy, and responsive behavior.
 4. Prefer unitless line-height for scalable text roles; prevent headings and localized copy from overlapping.
 5. Use robust system fallbacks and font-display strategies. Verify via `localhost_audit_visual_a11y` that webfonts actually loaded (`document.fonts` errors = 0), no text is vertically clipped (`scrollHeight > clientHeight`), no visible prose/UI label drops below readable size (`< 11px`), and reading measure stays bounded.
-6. Test long Indonesian words, mixed Indonesian/English, dates, currency, numbers, code, and diacritics.
+6. Test long Indonesian words, mixed Indonesian/English, dates, currency, numbers, code, and diacritics; pair typography checks with `content-writing-id` / `content-writing-en` so visible UI copy stays natural and free of "3D" jargon or placeholder text.
 7. Check 200% zoom, keyboard focus, semantic heading order, and text contrast across every enabled color scheme (`light` and/or `dark`).
 8. Capture screenshots at narrow, medium, and wide viewports in both light and dark modes where enabled.
 

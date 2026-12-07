@@ -1,4 +1,6 @@
 import type { DetectedRepoContext, ProjectBlueprint } from './blueprint.js';
+import type { ContentCopyIssue, VisibleTextSample } from './content-copy-auditor.js';
+export type { ContentCopyIssue, VisibleTextSample };
 import type {
   EvidenceRecord,
   ExecutionPlan,
@@ -114,6 +116,7 @@ export interface VisualA11yAuditInput {
   evidenceDirectory: string;
   timeoutMs: number;
   captureScreenshots?: ScreenshotCaptureMode;
+  forbid3DCopy?: boolean;
 }
 
 export interface AxeViolationSummary {
@@ -206,6 +209,7 @@ export interface VisualA11yCaseResult {
   longTaskCount?: number | undefined;
   keyboardFocusIssues?: KeyboardFocusIssue[] | undefined;
   hydrationWarnings?: string[] | undefined;
+  contentCopyIssues?: ContentCopyIssue[] | undefined;
   ariaSnapshotPath: string;
   screenshotPath: string | null;
   screenshotBytes?: number | undefined;
@@ -249,6 +253,8 @@ export interface VisualA11yAuditReport {
   maxClsScore?: number | null | undefined;
   totalKeyboardFocusIssues?: number | undefined;
   totalHydrationWarnings?: number | undefined;
+  totalContentCopyErrors?: number | undefined;
+  totalContentCopyWarnings?: number | undefined;
   themeToggleCheck: ThemeToggleVerification | null;
   overallStatus: 'pass' | 'fail';
   results: VisualA11yCaseResult[];

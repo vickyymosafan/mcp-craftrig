@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type {
   AutonomyMode,
+  BlueprintContentPolicy,
   BlueprintPhase,
   BlueprintRequirement,
   ProjectBlueprint
@@ -42,6 +43,31 @@ function extractThemeMode(text: string): ProjectBlueprint['themePolicy']['mode']
   if (/dark[- ]only|always[- ]dark|dark saja|hanya dark/i.test(text)) return 'dark';
   if (/light[- ]only|always[- ]light|light saja|hanya light/i.test(text)) return 'light';
   return 'both-system';
+}
+
+export function inferContentPolicyFromText(text: string): BlueprintContentPolicy {
+  const isBilingual =
+    /\b(?:bilingual|dwibahasa|language\s+switcher|i18n)\b|indonesia\s*(?:\+|&|dan|\/)\s*(?:inggris|english)|english\s*(?:\+|&|and|\/)\s*indonesia/i.test(text);
+  const explicitId = /\bbahasa\s+indonesia\b/i.test(text);
+  const explicitEn = /\b(?:bahasa\s+inggris|english\s+(?:only|copy|content))\b/i.test(text);
+
+  let language: BlueprintContentPolicy['language'];
+  if (isBilingual || (explicitId && explicitEn)) {
+    language = 'bilingual';
+  } else if (explicitId) {
+    language = 'id';
+  } else if (explicitEn) {
+    language = 'en';
+  } else {
+    const idHits = (text.match(/\b(?:halaman|toko|keranjang|pembayaran|pengguna|katalog|daftar|masuk|beranda|produk|pelanggan|perusahaan|tentang|kontak|buatkan|dengan|untuk|yang)\b/gi) ?? []).length;
+    language = idHits >= 2 ? 'id' : 'en';
+  }
+
+  return {
+    language,
+    tone: null,
+    forbid3DCopy: true
+  };
 }
 
 function slugify(value: string): string {
@@ -288,6 +314,7 @@ export function parseMarkdownBlueprint(input: ParseBlueprintMarkdownInput): Proj
       mode: extractThemeMode(markdown),
       direction: null
     },
+    contentPolicy: inferContentPolicyFromText(markdown),
     autonomyMode: input.autonomyMode ?? 'full-auto',
     routes: allRoutes,
     domains: allDomains,

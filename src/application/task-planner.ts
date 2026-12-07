@@ -4,7 +4,7 @@ import type { ExecutionPlan, ExecutionPlanPhaseSummary, TaskNode, WorkDomain } f
 import { QUALITY_DIMENSIONS } from '../domain/models.js';
 import { assertAcyclicDependencyGraph } from '../domain/dag-validator.js';
 import { detectDomainsFromText } from './blueprint-parser.js';
-import { routeSkillsForBlueprint, selectTaskEffortProfile } from './skill-router.js';
+import { routeSkillsForBlueprint, selectContentWritingSkills, selectTaskEffortProfile } from './skill-router.js';
 
 const now = () => new Date().toISOString();
 
@@ -255,6 +255,7 @@ export class TaskPlanner {
     const hasSecurityOrBackend = domains.includes('security') || domains.includes('backend') || Boolean(blueprint.stack.auth);
 
     const routing = routeSkillsForBlueprint(blueprint);
+    const contentWritingSkills = selectContentWritingSkills(blueprint);
     const tasks: TaskNode[] = [];
     const add = (task: Parameters<typeof createTask>[1]) => {
       const created = createTask(planId, task);
@@ -336,7 +337,13 @@ export class TaskPlanner {
 
         for (const workDomain of implDomains) {
           const profile = selectTaskEffortProfile('feature-implement', workDomain);
-          profile.skillIds.forEach(s => usedSkills.add(s));
+          const taskSkillIds = workDomain === 'frontend' && contentWritingSkills[0]
+            ? [...new Set([...profile.skillIds, contentWritingSkills[0]])].slice(0, 2)
+            : profile.skillIds;
+          taskSkillIds.forEach(s => usedSkills.add(s));
+          if (workDomain === 'frontend') {
+            contentWritingSkills.forEach(s => usedSkills.add(s));
+          }
           const ownerRole =
             workDomain === 'threejs' ? 'threejs-developer'
             : workDomain === 'backend' ? 'backend-developer'
@@ -350,7 +357,7 @@ export class TaskPlanner {
             title: `[${phase.name}] Implement ${workDomain} (${phase.features.slice(0, 2).join(', ')})`,
             description: `Goal: ${phase.goal}. Routes: ${phase.routes.join(', ')}. Features: ${phase.features.join('; ')}. Acceptance: ${phase.acceptanceCriteria.join(' | ')}`,
             ownerRole,
-            skillIds: profile.skillIds,
+            skillIds: taskSkillIds,
             primarySkill: profile.primarySkill,
             executionMode: profile.executionMode,
             modelTier: profile.modelTier,

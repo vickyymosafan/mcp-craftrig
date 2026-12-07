@@ -114,6 +114,12 @@ export interface BlueprintLintIssue {
   followUpQuestion?: InterviewQuestion;
 }
 
+export interface BlueprintContentPolicy {
+  language: 'id' | 'en' | 'bilingual';
+  tone: string | null;
+  forbid3DCopy: boolean;
+}
+
 export interface ProjectBlueprint {
   id: string;
   title: string;
@@ -132,6 +138,7 @@ export interface ProjectBlueprint {
     mode: 'light' | 'dark' | 'both-system' | 'custom';
     direction: string | null;
   };
+  contentPolicy?: BlueprintContentPolicy;
   autonomyMode: AutonomyMode;
   routes: string[];
   domains: WorkDomain[];

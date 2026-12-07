@@ -252,6 +252,7 @@ export function registerLocalhostTools(ctx: McpRegistrationContext): void {
       expectedSectionPolarity: z.enum(['follow-active-theme', 'contrast-bands', 'always-dark-media-showcase', 'always-light-reading', 'custom']).optional(),
       themeToggleSelector: z.string().min(1).max(200).optional(),
       testReducedMotion: z.boolean().default(true),
+      forbid3DCopy: z.boolean().default(true),
       captureScreenshots: z.enum(captureModes).default('failures-only'),
       detailLevel: z.enum(detailLevels).default('compact'),
       timeoutMs: z.number().int().min(1000).max(120000).default(deps.browserTimeoutMs),
@@ -272,6 +273,7 @@ export function registerLocalhostTools(ctx: McpRegistrationContext): void {
         expectedSectionPolarity: input.expectedSectionPolarity,
         themeToggleSelector: input.themeToggleSelector,
         testReducedMotion: input.testReducedMotion,
+        forbid3DCopy: input.forbid3DCopy,
         captureScreenshots: input.captureScreenshots,
         evidenceDirectory,
         timeoutMs: input.timeoutMs
@@ -309,6 +311,8 @@ export function registerLocalhostTools(ctx: McpRegistrationContext): void {
           maxClsScore: report.maxClsScore ?? null,
           totalKeyboardFocusIssues: report.totalKeyboardFocusIssues ?? 0,
           totalHydrationWarnings: report.totalHydrationWarnings ?? 0,
+          totalContentCopyErrors: report.totalContentCopyErrors ?? 0,
+          totalContentCopyWarnings: report.totalContentCopyWarnings ?? 0,
           themeToggleCheck: report.themeToggleCheck,
           ...(regressionDiff ? { regressionDiff } : {}),
           results: report.results.map(item => ({
