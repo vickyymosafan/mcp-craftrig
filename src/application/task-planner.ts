@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { AutonomyMode, ProjectBlueprint } from '../domain/blueprint.js';
+import type { AutonomyMode, ProjectBlueprint, RepoLayoutHints } from '../domain/blueprint.js';
 import type { ExecutionPlan, ExecutionPlanPhaseSummary, TaskNode, WorkDomain } from '../domain/models.js';
 import { QUALITY_DIMENSIONS } from '../domain/models.js';
 import { assertAcyclicDependencyGraph } from '../domain/dag-validator.js';
@@ -38,6 +38,41 @@ function createTask(planId: string, partial: PlannerTaskDraft): TaskNode {
     status: 'pending', evidenceIds: [], claimedBy: null,
     createdAt: timestamp, updatedAt: timestamp, completedAt: null, failureReason: null
   };
+}
+
+function resolveGroundedPaths(
+  layout: RepoLayoutHints | undefined,
+  kind: 'foundation' | 'design' | 'frontend' | 'backend' | 'threejs',
+  phaseSlug: string
+): string[] {
+  const base = layout?.srcRoot === '.' ? '' : 'src';
+  const join = (sub: string) => (base ? `${base}/${sub}` : sub);
+
+  switch (kind) {
+    case 'foundation':
+      return layout?.srcRoot === '.'
+        ? ['lib', 'types', 'package.json']
+        : ['src/domain', 'src/shared', 'package.json'];
+    case 'design':
+      if (layout?.stylesDir) {
+        return [layout.stylesDir, join('theme'), join('tokens')];
+      }
+      return layout?.srcRoot === '.'
+        ? ['styles', 'theme', 'tokens']
+        : ['src/styles', 'src/theme', 'src/tokens'];
+    case 'threejs':
+      return [join(`three/${phaseSlug}`), join('scenes')];
+    case 'backend':
+      if (layout?.apiDir) {
+        return [`${layout.apiDir}/${phaseSlug}`, join(`services/${phaseSlug}`)];
+      }
+      return [join(`api/${phaseSlug}`), join(`services/${phaseSlug}`)];
+    case 'frontend': {
+      const routeBase = layout?.appOrPagesDir ?? join('pages');
+      const compBase = layout?.componentsDir ?? join('features');
+      return [`${compBase}/${phaseSlug}`, `${routeBase}/${phaseSlug}`];
+    }
+  }
 }
 
 export class TaskPlanner {
@@ -258,7 +293,7 @@ export class TaskPlanner {
           dependsOn: upstreamTaskIds,
           parallelGroup: `phase-${phase.order}`,
           requiredEvidence: true,
-          recommendedPaths: ['src/domain', 'src/shared', 'package.json'],
+          recommendedPaths: resolveGroundedPaths(blueprint.repoLayout, 'foundation', phaseSlug),
           phaseId: phase.id,
           phaseName: phase.name,
           phaseOrder: phase.order,
@@ -282,7 +317,7 @@ export class TaskPlanner {
             dependsOn: upstreamTaskIds,
             parallelGroup: `phase-${phase.order}`,
             requiredEvidence: true,
-            recommendedPaths: ['src/styles', 'src/theme', 'src/tokens'],
+            recommendedPaths: resolveGroundedPaths(blueprint.repoLayout, 'design', phaseSlug),
             phaseId: phase.id,
             phaseName: phase.name,
             phaseOrder: phase.order,
@@ -307,9 +342,9 @@ export class TaskPlanner {
             : workDomain === 'backend' ? 'backend-developer'
             : 'frontend-developer';
           const scopedPaths =
-            workDomain === 'threejs' ? [`src/three/${phaseSlug}`, 'src/scenes']
-            : workDomain === 'backend' ? [`src/api/${phaseSlug}`, `src/services/${phaseSlug}`]
-            : [`src/features/${phaseSlug}`, `src/pages/${phaseSlug}`];
+            workDomain === 'threejs' ? resolveGroundedPaths(blueprint.repoLayout, 'threejs', phaseSlug)
+            : workDomain === 'backend' ? resolveGroundedPaths(blueprint.repoLayout, 'backend', phaseSlug)
+            : resolveGroundedPaths(blueprint.repoLayout, 'frontend', phaseSlug);
 
           const taskId = add({
             title: `[${phase.name}] Implement ${workDomain} (${phase.features.slice(0, 2).join(', ')})`,

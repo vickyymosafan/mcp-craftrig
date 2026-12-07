@@ -10,6 +10,7 @@ import {
   toReleaseFileLocksInput
 } from './input-normalizers.js';
 import {
+  buildWaveResourceLinks,
   checkpointIds,
   commitTypes,
   emitLog,
@@ -70,7 +71,16 @@ export function registerExecutionTools(ctx: McpRegistrationContext): void {
       }
       const batchResult = await deps.taskService.claimReadyBatch(normalized.planId, normalized.claims);
       const checklistPath = await deps.checklistWriter.write(normalized.planId);
-      return result({ ...batchResult, checklistPath });
+      const packetLinks = buildWaveResourceLinks(
+        batchResult.claimedTasks.map(task => ({
+          taskId: task.id,
+          title: task.title,
+          packetUri: `craftrig://plans/${normalized.planId}/tasks/${task.id}/packet`,
+          primarySkill: task.primarySkill ?? null,
+          skillUri: task.primarySkill ? `craftrig://skills/${task.primarySkill}` : null
+        }))
+      );
+      return result({ ...batchResult, checklistPath }, packetLinks);
     } catch (error) { return errorResult(error); }
   });
 

@@ -191,10 +191,12 @@ export function toAnswerInterviewInput(input: {
 export function toAutopilotNextOptions(input: {
   approvePhaseId?: string | undefined;
   maxWaveSize?: number | undefined;
-}): { approvePhaseId?: string; maxWaveSize?: number } {
+  includeTraceability?: boolean | undefined;
+}): { approvePhaseId?: string; maxWaveSize?: number; includeTraceability?: boolean } {
   return stripUndefined({
     approvePhaseId: input.approvePhaseId,
-    maxWaveSize: input.maxWaveSize
+    maxWaveSize: input.maxWaveSize,
+    includeTraceability: input.includeTraceability
   });
 }
 

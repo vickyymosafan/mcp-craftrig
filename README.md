@@ -8,7 +8,7 @@
 [![TypeScript](https://img.shields.io/badge/TypeScript-Strict-blue.svg)](tsconfig.json)
 [![MCP Protocol](https://img.shields.io/badge/MCP-SDK%20v2%20%7C%2039%20Tools-purple.svg)](https://modelcontextprotocol.io)
 [![Agent Skills](https://img.shields.io/badge/Skills-21%20Portable-indigo.svg)](.agent/skills/)
-[![Test Suite](https://img.shields.io/badge/Tests-111%2F111%20PASS-success.svg)](tests/)
+[![Test Suite](https://img.shields.io/badge/Tests-118%2F118%20PASS-success.svg)](tests/)
 
 **Craftrig** is an open-source Model Context Protocol (MCP) server engineered to orchestrate multi-agent coding workflows with **Clean Architecture**, **Blueprint Architect interviews**, **token-efficient multi-phase DAG autopilot**, **case-insensitive file ownership locks with SHA-256 drift detection**, **automated localhost Playwright QA**, **mandatory final file-sync audits**, and **Conventional Commits 1.0.0 generation (without pushing)**.
 
@@ -66,9 +66,9 @@ Designed for complete multi-phase builds from an initial idea or full specificat
    - Routes only required skills via deterministic domain/regex rules, explicitly recording skipped skills (`telemetry.skillsSkipped`) and assigning each task an `executionMode` (`tool`, `inline`, or `subagent`), `modelTier` (`deep`, `standard`, `fast`), and 1 Tier-1 `primarySkill`.
 3. **Iterative Autopilot Execution (`craftrig_autopilot_next`):**
    - **`state: "verify"` (Zero-Token Checks First):** Prioritizes deterministic CLI/MCP verification (`localhost_ensure_dev_server`, `localhost_inspect_responsive`, `localhost_audit_visual_a11y`, typecheck/build) **before** spawning any QA subagents.
-   - **`state: "dispatch"`:** Selects a disjoint wave respecting `CRAFTRIG_MAX_PARALLEL_TASKS`, active `in_progress` file locks, and unscoped-task isolation. Claim the wave atomically via `craftrig_claim_ready_batch`, read compact context from `craftrig://plans/{planId}/tasks/{taskId}/packet`, and submit structured `handoff` (`summary`, `changedFiles`, `contracts`, `decisions`, `testsRun`) to `craftrig_complete_task`.
-   - **`state: "repair"`:** On failed verification, creates a single targeted 1-skill repair task carrying only failed evidence IDs and decrements the repair iteration budget.
-   - **`state: "needs_human"`:** Pauses cleanly for phase-gate approval (`approvePhaseId`) or when the repair budget is exhausted.
+   - **`state: "dispatch"`:** Selects a disjoint wave respecting `CRAFTRIG_MAX_PARALLEL_TASKS`, active `in_progress` file locks, repo-grounded `recommendedPaths`, and unscoped-task isolation. Emits compact `traceabilitySummary` (-67% wave tokens), native MCP SDK v2 `resource_link` blocks, and pre-compiled `subagentBrief` instructions. Claim via `craftrig_claim_ready_batch`, read barrier-aware `craftrig://plans/{planId}/tasks/{taskId}/packet` (with Phase 0 `sharedContracts` + disk-verified `verifiedExports`), and submit structured `handoff` (`summary`, `changedFiles` verified on disk, `contracts`, `decisions`, `testsRun`) to `craftrig_complete_task`.
+   - **`state: "repair"`:** On `status: "failed"`, creates a single targeted 1-skill repair task targeting actual implementation files (not `evidence/*`) with structured `failureContext`, defect evidence details, and `priorRepairAttempts` anti-thrashing history.
+   - **`state: "needs_human"`:** Pauses cleanly for phase-gate approval (`approvePhaseId`), when the repair budget is exhausted, or when a subagent reports `status: "blocked"` (`INSUFFICIENT_CONTEXT`) — escalating directly to the user with **0 repair budget consumed**.
    - **Crash / Session Recovery (`craftrig_autopilot_resume`):** Automatically reclaims expired agent leases and orphaned file locks, then resumes the active wave.
 4. **`state: "done"` — Verified Final Output:**
    - Automatically evaluates the anti-gaming quality gate (`REQ-ID` traceability + evidence-backed checkpoints).
@@ -108,7 +108,7 @@ Even without creating an execution plan, you can use Craftrig directly for rapid
 2. **Mandatory Conventional Commits 1.0.0 Output (Never Pushes):**
    - Automatically formats `<type>(<scope>)[!]: <imperative description>` (`<= 72` chars) + structured body + `Refs:` / `BREAKING CHANGE:` footers across every final tool output, checklist, and `craftrig_prepare_commit_message` with `noPush: true`.
 3. **Anti-Gaming Hard Quality Gate & Tamper-Evident Evidence:**
-   - `PASS` checkpoints require valid plan-scoped `evidenceId`s with tamper-evident **SHA-256 artifact hashes** re-verified at gate evaluation (`accessibility`, `typography-color`, and `performance` enforce real hard thresholds: `LCP <= 2500ms`, `CLS <= 0.1`, zero keyboard traps/missing focus rings, zero hydration mismatches, zero secret leaks, and no modified/missing artifacts).
+   - `PASS` checkpoints require valid plan-scoped `evidenceId`s with tamper-evident **SHA-256 artifact hashes** re-verified at gate evaluation, **independent verification enforcement** (blocks implementation authors from self-approving manual QA checkpoints while allowing zero-token deterministic tools), and real hard thresholds (`LCP <= 2500ms`, `CLS <= 0.1`, zero keyboard traps/missing focus rings, zero hydration mismatches, zero secret leaks, and no modified/missing artifacts).
    - Lean SQLite WAL backend (`node:sqlite`, 512 KB cache cap, bounded WAL, idle auto-close to 0 RAM) + 50 MB default LRU evidence quota (`blobs/<sha256>.jpg`) that protects active and `PASS` checkpoint artifacts.
 4. **MCP SDK v2 Native Capabilities:**
    - All **39 tool names** strictly satisfy `^[a-zA-Z0-9_-]{1,50}$` with human-readable `title`, explicit `openWorldHint: false`, and built-in `ServerOptions.instructions` so every tool auto-enables cleanly in Antigravity (`mcp_craftrig_<tool>` `<= 64` chars) and all other MCP hosts.

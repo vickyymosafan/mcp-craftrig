@@ -64,6 +64,8 @@ export interface TaskNode {
   primarySkill?: string | null;
   handoff?: TaskHandoff | null;
   estimatedPacketTokens?: number;
+  repairForTaskId?: string | null;
+  failedEvidenceIds?: string[];
 }
 
 export interface BatchClaimItem {

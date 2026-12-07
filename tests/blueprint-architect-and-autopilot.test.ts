@@ -168,7 +168,7 @@ test('AutopilotService runs multi-phase blueprint from dispatch -> structured ha
       if (step.state === 'done') {
         assert.equal(step.progress.percentage, 100);
         assert.equal(step.gateStatus?.status, 'pass');
-        assert.ok(step.traceability.length > 0);
+        assert.ok(step.traceability && step.traceability.length > 0);
         assert.ok(step.traceability.every(t => t.verified), 'Every REQ-ID must be verified with evidence');
         assert.ok(step.conventionalCommit, 'Done state must include Conventional Commit message');
         assert.equal(step.conventionalCommit.specVersion, '1.0.0');

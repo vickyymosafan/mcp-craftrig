@@ -143,14 +143,17 @@ export function registerLocalhostTools(ctx: McpRegistrationContext): void {
         path: path.relative(deps.workspaceRoot, report.reportPath),
         uri: null,
         metadata: {
+          source: 'deterministic-tool',
           auditType: 'responsive',
           runId: report.runId,
           overallStatus: report.overallStatus,
           passedCases: report.passedCases,
           failedCases: report.failedCases,
+          failedRoutes: [...new Set(report.results.filter(r => !r.passed).map(r => r.route))],
           maxLcpMs,
           maxClsScore,
           totalHydrationWarnings,
+          ...(regressionDiff ? { regressionDiff } : {}),
           results: report.results.map(item => ({
             route: item.route,
             viewport: item.viewport.name,
@@ -222,7 +225,7 @@ export function registerLocalhostTools(ctx: McpRegistrationContext): void {
         description: `${report.steps.filter(step => step.status === 'pass').length}/${report.steps.length} interaction steps passed.`,
         path: path.relative(deps.workspaceRoot, report.reportPath),
         uri: null,
-        metadata: { passed: report.passed, metricsHash: report.metricsHash, steps: report.steps },
+        metadata: { source: 'deterministic-tool', passed: report.passed, metricsHash: report.metricsHash, steps: report.steps },
         createdBy: input.createdBy
       });
       const finalBundle = report.passed
@@ -292,11 +295,13 @@ export function registerLocalhostTools(ctx: McpRegistrationContext): void {
         path: path.relative(deps.workspaceRoot, report.reportPath),
         uri: null,
         metadata: {
+          source: 'deterministic-tool',
           auditType: 'visual-a11y',
           runId: report.runId,
           overallStatus: report.overallStatus,
           testedColorSchemes: report.testedColorSchemes,
           expectedColorSchemes: input.colorSchemes,
+          failedRoutes: [...new Set(report.results.filter(r => !r.passed).map(r => r.route))],
           totalContrastViolations: report.totalContrastViolations,
           totalAxeViolations: report.totalAxeViolations,
           totalIncompleteContrast: report.totalIncompleteContrast,
@@ -305,6 +310,7 @@ export function registerLocalhostTools(ctx: McpRegistrationContext): void {
           totalKeyboardFocusIssues: report.totalKeyboardFocusIssues ?? 0,
           totalHydrationWarnings: report.totalHydrationWarnings ?? 0,
           themeToggleCheck: report.themeToggleCheck,
+          ...(regressionDiff ? { regressionDiff } : {}),
           results: report.results.map(item => ({
             route: item.route,
             colorScheme: item.colorScheme,

@@ -28,6 +28,14 @@ export type BlueprintPresetId =
   | '3d-showroom'
   | 'fullstack-app';
 
+export interface RepoLayoutHints {
+  srcRoot: string;
+  appOrPagesDir: string | null;
+  componentsDir: string | null;
+  stylesDir: string | null;
+  apiDir: string | null;
+}
+
 export interface DetectedRepoContext {
   hasPackageJson: boolean;
   framework: string | null;
@@ -41,6 +49,7 @@ export interface DetectedRepoContext {
   existingRoutes: string[];
   dependencies: string[];
   assumptions: Record<string, string>;
+  repoLayout?: RepoLayoutHints;
 }
 
 export interface InterviewQuestion {
@@ -131,6 +140,7 @@ export interface ProjectBlueprint {
   requirements: BlueprintRequirement[];
   phases: BlueprintPhase[];
   lintIssues: BlueprintLintIssue[];
+  repoLayout?: RepoLayoutHints;
   markdownPath?: string | null;
   jsonPath?: string | null;
   createdAt: string;
@@ -143,6 +153,9 @@ export interface TaskHandoff {
   contracts: string[];
   decisions: string[];
   testsRun: string[];
+  insufficientContext?: string[] | undefined;
+  verifiedExports?: Record<string, string[]> | undefined;
+  groundedAt?: string | undefined;
 }
 
 export interface PlanTelemetry {

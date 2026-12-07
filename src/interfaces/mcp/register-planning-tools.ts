@@ -15,6 +15,7 @@ import {
 import {
   autonomyModes,
   blueprintPresets,
+  buildWaveResourceLinks,
   emitProgress,
   errorResult,
   FINAL_OUTPUT_REQUIREMENT,
@@ -102,8 +103,9 @@ export function registerPlanningTools(ctx: McpRegistrationContext): void {
       const firstWave = await autopilot.next(created.plan.id);
       await emitProgress(toolCtx, 3, 3, `Ready: ${created.tasks.length} tasks across ${created.plan.phases?.length ?? 1} phases.`);
 
+      const waveLinks = buildWaveResourceLinks(firstWave.dispatchWave);
       if (input.includeFullPlan) {
-        return result({ ...created, checklistPath, firstWave });
+        return result({ ...created, checklistPath, firstWave }, waveLinks);
       }
       return result({
         plan: created.plan,
@@ -121,19 +123,20 @@ export function registerPlanningTools(ctx: McpRegistrationContext): void {
         })),
         checklistPath,
         firstWave
-      });
+      }, waveLinks);
     } catch (error) {
       return errorResult(error);
     }
   });
 
   registerCraftrigTool('autopilot_next', {
-    description: 'Advance the autopilot loop: recover expired leases, prioritize zero-token checks, return disjoint parallel subagent waves, or trigger targeted repair.',
+    description: 'Advance autopilot: recover expired leases, escalate blocked tasks cleanly, prioritize zero-token checks, return compact disjoint waves + resource_link packets, or spawn grounded repair.',
     annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
     inputSchema: z.object({
       planId: z.string().uuid(),
       approvePhaseId: z.string().min(1).max(120).optional(),
-      maxWaveSize: z.number().int().min(1).max(16).optional()
+      maxWaveSize: z.number().int().min(1).max(16).optional(),
+      includeTraceability: z.boolean().default(false)
     })
   }, async (input, toolCtx) => {
     try {
@@ -144,7 +147,7 @@ export function registerPlanningTools(ctx: McpRegistrationContext): void {
         Math.max(1, nextWave.progress.tasksTotal),
         `[${nextWave.state}] ${nextWave.phase?.name ?? 'Autopilot'} — ${nextWave.progress.tasksDone}/${nextWave.progress.tasksTotal} tasks (${nextWave.progress.percentage}%)`
       );
-      return result(nextWave);
+      return result(nextWave, buildWaveResourceLinks(nextWave.dispatchWave));
     } catch (error) {
       return errorResult(error);
     }
@@ -163,7 +166,7 @@ export function registerPlanningTools(ctx: McpRegistrationContext): void {
         Math.max(1, resumed.progress.tasksTotal),
         `Resumed (${resumed.recoveredLocksCount} lock(s) recovered): ${resumed.phase?.name ?? 'Autopilot'}`
       );
-      return result(resumed);
+      return result(resumed, buildWaveResourceLinks(resumed.dispatchWave));
     } catch (error) {
       return errorResult(error);
     }

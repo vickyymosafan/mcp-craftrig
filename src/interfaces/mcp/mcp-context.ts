@@ -68,8 +68,47 @@ export const handoffSchema = z.object({
   changedFiles: z.array(z.string().max(500)).max(200).default([]),
   contracts: z.array(z.string().max(500)).max(100).default([]),
   decisions: z.array(z.string().max(500)).max(50).default([]),
-  testsRun: z.array(z.string().max(500)).max(50).default([])
+  testsRun: z.array(z.string().max(500)).max(50).default([]),
+  insufficientContext: z.array(z.string().max(400)).max(20).optional()
 });
+
+export interface McpResourceLink {
+  type: 'resource_link';
+  uri: string;
+  name: string;
+  description?: string;
+  mimeType?: string;
+}
+
+export function buildWaveResourceLinks(
+  items: ReadonlyArray<{ taskId: string; title: string; packetUri: string; primarySkill?: string | null; skillUri?: string | null }>
+): McpResourceLink[] {
+  const links: McpResourceLink[] = [];
+  const seenUris = new Set<string>();
+  for (const item of items) {
+    if (!seenUris.has(item.packetUri)) {
+      seenUris.add(item.packetUri);
+      links.push({
+        type: 'resource_link',
+        uri: item.packetUri,
+        name: `packet:${item.taskId.slice(0, 8)}`,
+        description: `Compact grounded task packet for "${item.title}"`,
+        mimeType: 'application/json'
+      });
+    }
+    if (item.skillUri && item.primarySkill && !seenUris.has(item.skillUri)) {
+      seenUris.add(item.skillUri);
+      links.push({
+        type: 'resource_link',
+        uri: item.skillUri,
+        name: `skill:${item.primarySkill}`,
+        description: `Primary Agent Skill guide: ${item.primarySkill}`,
+        mimeType: 'text/markdown'
+      });
+    }
+  }
+  return links;
+}
 
 export const FINAL_OUTPUT_REQUIREMENT =
   'MANDATORY: (1) Report fileSyncAudit (verified files on disk + warn NOT to click Overwrite on stale/unsaved editor tabs; close with Don\'t Save or run File: Revert File) and (2) Include conventionalCommit.fullMessage (Conventional Commits 1.0.0) in your final output. Do NOT run git push without explicit user authorization.';
@@ -161,10 +200,13 @@ export function isRequestAborted(ctx: unknown): boolean {
   return Boolean(signal?.aborted);
 }
 
-export function result(value: unknown) {
-  const content: Array<{ type: 'text'; text: string }> = [
+export function result(value: unknown, resourceLinks?: readonly McpResourceLink[]) {
+  const content: Array<{ type: 'text'; text: string } | McpResourceLink> = [
     { type: 'text' as const, text: JSON.stringify(value) }
   ];
+  if (resourceLinks && resourceLinks.length > 0) {
+    content.push(...resourceLinks);
+  }
   const record = value as {
     conventionalCommit?: { fullMessage?: string };
     fileSyncAudit?: FinalFileSyncAudit | null;
@@ -209,7 +251,7 @@ export function errorResult(error: unknown, recoveryHint?: string) {
     if (error.name === 'ConflictError') {
       if (error.message.includes('dependencies are not complete')) {
         hint = 'Use craftrig_get_ready_tasks to find tasks whose dependencies are already satisfied.';
-      } else if (error.message.includes('File ownership conflict')) {
+      } else if (error.message.includes('File ownership conflict') || error.message.includes('Scope-escape detected')) {
         hint = 'Use craftrig_list_file_locks to inspect active locks, wait for the conflicting task, or claim disjoint subpaths.';
       } else if (error.message.includes('Repair budget exhausted')) {
         hint = 'Escalate to human review; do not continue automatic repair loops without authorization.';
@@ -221,6 +263,10 @@ export function errorResult(error: unknown, recoveryHint?: string) {
         hint = 'Record evidence first using craftrig_record_evidence before completing this task.';
       } else if (error.message.includes('A PASS checkpoint requires evidence')) {
         hint = 'Attach valid plan-scoped evidence IDs when marking a quality checkpoint as PASS.';
+      } else if (error.message.includes('Handoff grounding failed')) {
+        hint = 'Verify changedFiles exist and are non-empty on disk before calling craftrig_complete_task; never report uncreated or phantom file paths.';
+      } else if (error.message.includes('Independent verification violation')) {
+        hint = 'Run deterministic QA tools (localhost_inspect_responsive / localhost_audit_visual_a11y / tests) or delegate verification to an independent reviewer agent.';
       }
     }
   }

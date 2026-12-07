@@ -30,6 +30,68 @@ export function buildInitialCheckpoints(plan: ExecutionPlan, timestamp: string):
 export const MAX_GOOD_LCP_MS = 2500;
 export const MAX_GOOD_CLS_SCORE = 0.1;
 
+const NON_AUTHOR_QA_ROLES = new Set([
+  'responsive-qa-agent',
+  'visual-qa-agent',
+  'functional-qa-agent',
+  'design-qa-agent',
+  'threejs-qa-agent',
+  'accessibility-qa-agent',
+  'security-qa-agent',
+  'performance-qa-agent',
+  'independent-assurance-lead',
+  'release-lead',
+  'discovery-lead',
+  'governance-lead'
+]);
+
+const DETERMINISTIC_EVIDENCE_KINDS = new Set([
+  'browser-report',
+  'test-report',
+  'build-log',
+  'security-report'
+]);
+
+/**
+ * Enforces the AGENTS.md independent-verification contract:
+ * An implementation agent cannot self-approve a QA checkpoint using only manual-review evidence.
+ * Deterministic tool artifacts (Playwright, axe, build/test/security reports) always pass without subagent tokens.
+ */
+export function validateIndependentVerification(
+  dimension: string,
+  attached: readonly EvidenceRecord[],
+  planTasks: readonly TaskNode[]
+): void {
+  if (attached.length === 0) return;
+
+  const hasDeterministicOrFallback = attached.some(ev =>
+    ev.metadata.source === 'deterministic-tool' ||
+    DETERMINISTIC_EVIDENCE_KINDS.has(ev.kind) ||
+    ev.metadata.singleAgentFallback === true
+  );
+  if (hasDeterministicOrFallback) return;
+
+  const implementationAuthors = new Set<string>();
+  for (const task of planTasks) {
+    if (task.status !== 'completed') continue;
+    if (task.executionMode === 'tool') continue;
+    if (!task.claimedBy?.trim()) continue;
+    if (NON_AUTHOR_QA_ROLES.has(task.ownerRole) || task.ownerRole.endsWith('-qa-agent')) continue;
+    implementationAuthors.add(task.claimedBy.trim().toLowerCase());
+  }
+  if (implementationAuthors.size === 0) return;
+
+  const allSelfApproved = attached.every(ev =>
+    implementationAuthors.has(ev.createdBy.trim().toLowerCase())
+  );
+  if (allSelfApproved) {
+    const selfAuthor = attached[0]!.createdBy;
+    throw new ValidationError(
+      `Independent verification violation: agent "${selfAuthor}" authored implementation work in this plan and cannot self-approve "${dimension}" using manual-review evidence alone. Run deterministic QA tools or delegate verification to an independent reviewer agent (or record metadata.singleAgentFallback=true when single-agent fallback is required).`
+    );
+  }
+}
+
 export function validateVisualOrA11yCheckpointEvidence(dimension: string, attached: readonly EvidenceRecord[]): void {
   if (dimension === 'performance') {
     const browserReports = attached.filter(ev => ev.kind === 'browser-report');

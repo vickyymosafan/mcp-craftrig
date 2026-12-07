@@ -726,6 +726,7 @@ export class BlueprintArchitectService {
       requirements,
       phases,
       lintIssues: [],
+      ...(session.detectedRepo.repoLayout ? { repoLayout: session.detectedRepo.repoLayout } : {}),
       markdownPath: null,
       jsonPath: null,
       createdAt: timestamp,

@@ -33,6 +33,7 @@ import { buildPlanConventionalCommit, type CommitOverrides } from './commit-mess
 import { buildFinalFileSyncAudit, type FinalFileSyncAudit } from './final-file-sync-audit.js';
 import { TaskPlanner, type CreatePlanInput } from './task-planner.js';
 import { selectTaskEffortProfile } from './skill-router.js';
+import { groundTaskHandoff } from './handoff-grounder.js';
 import {
   acquireTaskLocks,
   autoRecoverExpiredLeases,
@@ -50,6 +51,7 @@ import {
   computePlanInsightsFromSlice,
   computeRequirementTraceabilityFromSlice,
   evaluateGateChecks,
+  validateIndependentVerification,
   validateVisualOrA11yCheckpointEvidence
 } from './plan-analytics.js';
 
@@ -444,6 +446,19 @@ export class TaskService {
     reason: string | null = null,
     handoff: TaskHandoff | null = null
   ): Promise<TaskNode> {
+    let groundedHandoff: TaskHandoff | null = handoff;
+    if (status === 'completed' && handoff !== null && handoff.changedFiles.length > 0) {
+      const snapshot = await this.repository.read();
+      const peerActiveLocks = Object.values(snapshot.fileLocks ?? {}).filter(lock => lock.taskId !== taskId);
+      groundedHandoff = await groundTaskHandoff({
+        taskId,
+        handoff,
+        peerActiveLocks,
+        ...(this.fileFingerprinter ? { fileFingerprinter: this.fileFingerprinter } : {}),
+        ...(this.gitChangesReader ? { gitChangesReader: this.gitChangesReader } : {})
+      });
+    }
+
     return this.repository.transact(state => {
       const task = state.tasks[taskId];
       if (!task) throw new NotFoundError('Task', taskId);
@@ -461,6 +476,18 @@ export class TaskService {
       if (unrelated.length) {
         throw new ValidationError(`Evidence must belong to this plan and may only be linked to this task: ${unrelated.join(', ')}`);
       }
+      // Atomic re-check for peer active locks to eliminate TOCTOU races during async handoff grounding
+      if (status === 'completed' && groundedHandoff?.changedFiles.length) {
+        const activeLocks = Object.values(state.fileLocks ?? {});
+        for (const changedPath of groundedHandoff.changedFiles) {
+          const conflicting = activeLocks.find(lock => lock.taskId !== taskId && pathsOverlap(changedPath, lock.path));
+          if (conflicting) {
+            throw new ConflictError(
+              `Scope-escape detected: handoff changedFiles path "${changedPath}" overlaps active lock "${conflicting.path}" held by task ${conflicting.taskId} (agent "${conflicting.agentId}").`
+            );
+          }
+        }
+      }
       releaseLocksForTasks(state, new Set([taskId]));
       const timestamp = now();
       const updated: TaskNode = {
@@ -468,7 +495,7 @@ export class TaskService {
         status,
         evidenceIds: [...new Set([...task.evidenceIds, ...evidenceIds])],
         failureReason: reason,
-        handoff: handoff ?? task.handoff ?? null,
+        handoff: groundedHandoff ?? task.handoff ?? null,
         completedAt: status === 'completed' ? timestamp : null,
         updatedAt: timestamp
       };
@@ -536,7 +563,12 @@ export class TaskService {
       if (unrelated.length) throw new ValidationError(`Checkpoint evidence must belong to this plan: ${unrelated.join(', ')}`);
       const uniqueIds = [...new Set(evidenceIds)];
       if (status === 'pass') {
-        validateVisualOrA11yCheckpointEvidence(dimension, uniqueIds.map(id => state.evidence[id]!));
+        const attachedEvidence = uniqueIds.map(id => state.evidence[id]!);
+        validateVisualOrA11yCheckpointEvidence(dimension, attachedEvidence);
+        const planTasks = plan.taskIds
+          .map(id => state.tasks[id])
+          .filter((item): item is TaskNode => Boolean(item));
+        validateIndependentVerification(dimension, attachedEvidence, planTasks);
       }
       const checkpointId = `${planId}:${dimension}`;
       const previous = state.checkpoints[checkpointId];
@@ -823,6 +855,31 @@ export class TaskService {
       const timestamp = now();
       const repairId = randomUUID();
 
+      const isEvidenceOrRigPath = (p: string) => /^(evidence|\.craftrig)(\/|$)/i.test(p.replace(/\\/g, '/'));
+      const upstreamImplPaths: string[] = [];
+      for (const depId of failedTask.dependsOn) {
+        const dep = state.tasks[depId];
+        if (!dep) continue;
+        const candidateList = dep.handoff?.changedFiles?.length ? dep.handoff.changedFiles : dep.ownedPaths;
+        for (const p of candidateList) {
+          if (!isEvidenceOrRigPath(p)) upstreamImplPaths.push(p);
+        }
+      }
+      if (upstreamImplPaths.length === 0 && failedTask.phaseId) {
+        for (const id of plan.taskIds) {
+          const sibling = state.tasks[id];
+          if (!sibling || sibling.id === failedTask.id || sibling.phaseId !== failedTask.phaseId || sibling.executionMode === 'tool') continue;
+          const candidateList = sibling.handoff?.changedFiles?.length ? sibling.handoff.changedFiles : sibling.ownedPaths;
+          for (const p of candidateList) {
+            if (!isEvidenceOrRigPath(p)) upstreamImplPaths.push(p);
+          }
+        }
+      }
+      const fallbackNonEvidencePaths = (failedTask.recommendedPaths ?? []).filter(p => !isEvidenceOrRigPath(p));
+      const repairRecommendedPaths = upstreamImplPaths.length > 0
+        ? [...new Set(upstreamImplPaths)].slice(0, 12)
+        : (fallbackNonEvidencePaths.length > 0 ? fallbackNonEvidencePaths : ['src']);
+
       const repairTask: TaskNode = {
         id: repairId,
         planId,
@@ -837,7 +894,7 @@ export class TaskService {
         domains: [targetDomain],
         dependsOn: [],
         ownedPaths: [],
-        recommendedPaths: failedTask.recommendedPaths ?? ['src'],
+        recommendedPaths: repairRecommendedPaths,
         status: 'pending',
         parallelGroup: 'targeted-repair',
         requiredEvidence: true,
@@ -847,6 +904,8 @@ export class TaskService {
         phaseName: failedTask.phaseName ?? null,
         phaseOrder: failedTask.phaseOrder ?? null,
         requirementIds: failedTask.requirementIds ?? [],
+        repairForTaskId: failedTask.id,
+        failedEvidenceIds: [...failedEvidenceIds],
         createdAt: timestamp,
         updatedAt: timestamp,
         completedAt: null,

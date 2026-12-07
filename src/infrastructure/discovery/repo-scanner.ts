@@ -1,6 +1,6 @@
-import { readdir, readFile } from 'node:fs/promises';
+import { readdir, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
-import type { DetectedRepoContext } from '../../domain/blueprint.js';
+import type { DetectedRepoContext, RepoLayoutHints } from '../../domain/blueprint.js';
 import type { RepoScannerPort } from '../../domain/ports.js';
 
 async function listAppRoutes(root: string): Promise<string[]> {
@@ -65,6 +65,65 @@ async function detectDarkModeInCss(root: string): Promise<boolean> {
   return false;
 }
 
+async function dirExists(dirPath: string): Promise<boolean> {
+  try {
+    const info = await stat(dirPath);
+    return info.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+async function detectRepoLayout(root: string): Promise<RepoLayoutHints> {
+  const candidates = [
+    'src',
+    'src/app',
+    'app',
+    'src/pages',
+    'pages',
+    'src/components',
+    'components',
+    'src/ui',
+    'src/styles',
+    'styles',
+    'src/app/api',
+    'app/api',
+    'src/api',
+    'src/application'
+  ] as const;
+
+  const flags = await Promise.all(candidates.map(rel => dirExists(path.join(root, rel))));
+  const hasDir = new Set<string>();
+  candidates.forEach((rel, idx) => {
+    if (flags[idx]) hasDir.add(rel);
+  });
+
+  const srcRoot = hasDir.has('src') ? 'src' : (hasDir.has('app') || hasDir.has('pages') || hasDir.has('components') ? '.' : 'src');
+  const appOrPagesDir =
+    hasDir.has('src/app') ? 'src/app'
+    : hasDir.has('app') ? 'app'
+    : hasDir.has('src/pages') ? 'src/pages'
+    : hasDir.has('pages') ? 'pages'
+    : null;
+  const componentsDir =
+    hasDir.has('src/components') ? 'src/components'
+    : hasDir.has('components') ? 'components'
+    : hasDir.has('src/ui') ? 'src/ui'
+    : null;
+  const stylesDir =
+    hasDir.has('src/styles') ? 'src/styles'
+    : hasDir.has('styles') ? 'styles'
+    : null;
+  const apiDir =
+    hasDir.has('src/app/api') ? 'src/app/api'
+    : hasDir.has('app/api') ? 'app/api'
+    : hasDir.has('src/api') ? 'src/api'
+    : hasDir.has('src/application') ? 'src/application'
+    : null;
+
+  return { srcRoot, appOrPagesDir, componentsDir, stylesDir, apiDir };
+}
+
 export class WorkspaceRepoScanner implements RepoScannerPort {
   constructor(private readonly workspaceRoot: string) {}
 
@@ -112,9 +171,10 @@ export class WorkspaceRepoScanner implements RepoScannerPort {
     const hasMotionLib = has('framer-motion', 'motion', 'gsap', 'lenis', '@react-spring/web');
     const hasDatabase = has('prisma', '@prisma/client', 'drizzle-orm', 'mongoose', 'pg', 'mysql2', 'better-sqlite3', '@supabase/supabase-js');
     const hasAuth = has('next-auth', '@auth/core', '@clerk/nextjs', 'lucia', 'passport', 'jsonwebtoken', 'better-auth');
-    const [existingRoutes, hasDarkMode] = await Promise.all([
+    const [existingRoutes, hasDarkMode, repoLayout] = await Promise.all([
       listAppRoutes(this.workspaceRoot),
-      detectDarkModeInCss(this.workspaceRoot)
+      detectDarkModeInCss(this.workspaceRoot),
+      detectRepoLayout(this.workspaceRoot)
     ]);
 
     const assumptions: Record<string, string> = {};
@@ -138,7 +198,8 @@ export class WorkspaceRepoScanner implements RepoScannerPort {
       hasDarkMode,
       existingRoutes,
       dependencies: dependencies.slice(0, 60),
-      assumptions
+      assumptions,
+      repoLayout
     };
   }
 }
