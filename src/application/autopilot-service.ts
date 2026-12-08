@@ -329,7 +329,7 @@ export class AutopilotService {
     private readonly taskService: TaskService,
     private readonly defaultMaxParallelTasks = 4,
     private readonly gitChangesReader?: GitChangesReaderPort
-  ) {}
+  ) { }
 
   async buildCompactPacket(planId: string, taskId: string, maxPacketTokens = 2500): Promise<CompactTaskPacket> {
     const { plan, tasks, evidence, blueprint } = await this.taskService.getPlanChecklistBundle(planId);
@@ -409,13 +409,13 @@ export class AutopilotService {
 
     const linkedReqs = blueprint
       ? blueprint.requirements
-          .filter(r => (task.requirementIds ?? []).includes(r.id))
-          .map(r => ({
-            id: r.id,
-            title: r.title,
-            priority: r.priority,
-            acceptanceCriteria: r.acceptanceCriteria.slice(0, 4)
-          }))
+        .filter(r => (task.requirementIds ?? []).includes(r.id))
+        .map(r => ({
+          id: r.id,
+          title: r.title,
+          priority: r.priority,
+          acceptanceCriteria: r.acceptanceCriteria.slice(0, 4)
+        }))
       : [];
 
     const primaryName = task.primarySkill ?? task.skillIds[0] ?? null;
@@ -432,11 +432,11 @@ export class AutopilotService {
       : [];
     const contentPolicy = blueprint?.contentPolicy
       ? {
-          language: blueprint.contentPolicy.language,
-          tone: blueprint.contentPolicy.tone,
-          forbid3DCopy: blueprint.contentPolicy.forbid3DCopy,
-          recommendedSkillUris: contentSkillUris
-        }
+        language: blueprint.contentPolicy.language,
+        tone: blueprint.contentPolicy.tone,
+        forbid3DCopy: blueprint.contentPolicy.forbid3DCopy,
+        recommendedSkillUris: contentSkillUris
+      }
       : null;
 
     const packet: CompactTaskPacket = {
@@ -723,8 +723,8 @@ export class AutopilotService {
     if (toolReady.length > 0) {
       const schemes: Array<'light' | 'dark'> =
         blueprint?.themePolicy.mode === 'light' ? ['light']
-        : blueprint?.themePolicy.mode === 'dark' ? ['dark']
-        : ['light', 'dark'];
+          : blueprint?.themePolicy.mode === 'dark' ? ['dark']
+            : ['light', 'dark'];
       const routes = blueprint?.routes.length ? blueprint.routes : ['/'];
 
       const deterministicChecks: DeterministicCheckItem[] = toolReady.map(t => ({
